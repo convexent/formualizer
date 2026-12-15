@@ -153,6 +153,15 @@ sync:
   upstream's PyPI 0.17.1. A later upstream 0.17.2 is a different build:
   supermod's lock names this repository's release as the source, and its
   dependency gate refuses a `formualizer` from anywhere else.
+- `scripts/tests/test_release_preflight.py` checks that release shape
+  (`files: dist/*` and the wheel artifacts) in place of upstream's CLI
+  archives.
+- The function reference pages' standing line names 0.17.2, and the content
+  date manifest follows. The example results stay upstream's: they are
+  generated on Linux, and macOS's libm differs in the 15th digit for a few
+  complex-number and statistics examples, so don't regenerate them on a Mac.
+- Upstream c836b77c (benchmark harness dependencies, #811), cherry-picked
+  because `npm audit` fails v0.17.1's lockfile. The next sync takes it as is.
 - `.gitignore`, the fork's past CHANGELOG entries and this file.
 
 ## Sync policy
