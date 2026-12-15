@@ -779,7 +779,12 @@ class CliReleaseWorkflowTests(unittest.TestCase):
             self.assertNotIn("workflow_dispatch", self.job_block(text, job))
         self.assertIn('"./npm-tarballs/${file}"', publish)
         self.assertIn("--provenance", publish)
-        self.assertIn("files: cli-dist/*", self.job_block(text, "github-release"))
+        # convexent fork: the GitHub release carries the wheels and sdist that
+        # supermod installs through find-links, not the CLI archives
+        # (docs/UPSTREAM_SYNC.md, sync 2026-12-15).
+        release = self.job_block(text, "github-release")
+        self.assertIn("files: dist/*", release)
+        self.assertIn("pattern: wheels-*", release)
 
     def test_binstall_metadata_matches_release_archive_names(self) -> None:
         manifest = tomllib.loads(
