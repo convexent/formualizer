@@ -57,10 +57,10 @@ pub struct MidFn;
 /// Variadic: false
 /// Signature: MID(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for MidFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "MID"
     }
@@ -94,7 +94,9 @@ impl Function for MidFn {
                 String::new(),
             )));
         }
-        let end = ((start - 1) + count) as usize;
+        // start >= 1 and count >= 0, so a saturating add only clamps a sum past
+        // i64::MAX, which `min(.., len)` clamps anyway.
+        let end = (start - 1).saturating_add(count) as usize;
         let end = min(end, chars.len());
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
             chars[(start as usize - 1)..end].iter().collect(),
@@ -114,6 +116,7 @@ pub struct SubstituteFn;
 /// - If `old_text` is empty, the original text is returned unchanged.
 /// - With `instance_num`, only that 1-based occurrence is replaced.
 /// - Non-positive `instance_num` returns `#VALUE!`.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -146,10 +149,10 @@ pub struct SubstituteFn;
 /// Variadic: true
 /// Signature: SUBSTITUTE(arg1...: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for SubstituteFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "SUBSTITUTE"
     }
@@ -185,28 +188,64 @@ impl Function for SubstituteFn {
                     ExcelError::new_value(),
                 )));
             }
-            let mut idx = 0;
-            let mut count = 0;
-            let mut out = String::new();
-            while let Some(pos) = text[idx..].find(&old) {
-                out.push_str(&text[idx..idx + pos]);
-                count += 1;
-                if count == instance {
-                    out.push_str(&new);
-                    out.push_str(&text[idx + pos + old.len()..]);
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)));
-                } else {
-                    out.push_str(&old);
-                    idx += pos + old.len();
+            // Occurrences do not overlap: the search resumes after each one.
+            let nth = usize::try_from(instance - 1).unwrap_or(usize::MAX);
+            let Some((at, _)) = text.match_indices(old.as_str()).nth(nth) else {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)));
+            };
+            if let Some(error) = substituted_too_long(&text, &old, &new, 1) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+            }
+            let mut out = String::with_capacity(text.len() - old.len() + new.len());
+            out.push_str(&text[..at]);
+            out.push_str(&new);
+            out.push_str(&text[at + old.len()..]);
+            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)))
+        } else {
+            // Each occurrence can grow the text by `new - old`. Only when the
+            // most occurrences `text` has room for could pass the limit are
+            // they counted, and the result is refused before `replace`
+            // allocates it: 32,767 one-character matches replaced by 32,767
+            // characters each is a gigabyte.
+            if new.len() > old.len() {
+                let most = text.len() / old.len();
+                let ceiling = text
+                    .len()
+                    .saturating_add(most.saturating_mul(new.len() - old.len()));
+                if ceiling > crate::text_limit::MAX_CELL_TEXT_CHARS {
+                    let occurrences = text.matches(old.as_str()).count();
+                    if let Some(error) = substituted_too_long(&text, &old, &new, occurrences) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
                 }
             }
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)))
-        } else {
             Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
                 text.replace(&old, &new),
             )))
         }
     }
+}
+
+/// `#VALUE!` when replacing `occurrences` of `old` in `text` by `new` gives a
+/// text longer than a cell can hold. Computed from the lengths alone.
+fn substituted_too_long(
+    text: &str,
+    old: &str,
+    new: &str,
+    occurrences: usize,
+) -> Option<ExcelError> {
+    let limit = crate::text_limit::MAX_CELL_TEXT_CHARS;
+    // Bytes bound UTF-16 units from above: a result within the limit in bytes
+    // needs no count.
+    let bytes = (text.len() - occurrences * old.len())
+        .saturating_add(occurrences.saturating_mul(new.len()));
+    if bytes <= limit {
+        return None;
+    }
+    let units = (crate::text_limit::utf16_len(text)
+        - occurrences * crate::text_limit::utf16_len(old))
+    .saturating_add(occurrences.saturating_mul(crate::text_limit::utf16_len(new)));
+    (units > limit).then(crate::text_limit::text_too_long)
 }
 
 // REPLACE(old_text, start_num, num_chars, new_text)
@@ -221,6 +260,7 @@ pub struct ReplaceFn;
 /// - `num_chars` must be non-negative.
 /// - If start is beyond the end, the original text is returned unchanged.
 /// - Non-text inputs are coerced to text.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -253,10 +293,10 @@ pub struct ReplaceFn;
 /// Variadic: false
 /// Signature: REPLACE(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for ReplaceFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "REPLACE"
     }
@@ -291,7 +331,27 @@ impl Function for ReplaceFn {
         if start_idx > len {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)));
         }
-        let end_idx = (start_idx + num as usize).min(len);
+        // `num as usize` can truncate on 32-bit targets; saturate the sum.
+        let end_idx = start_idx
+            .saturating_add(usize::try_from(num).unwrap_or(usize::MAX))
+            .min(len);
+        // Excel limits the result to 32,767 UTF-16 units. The text and the
+        // replacement in bytes bound their units from above, so only a result
+        // that might pass the limit is counted.
+        if text.len().saturating_add(new.len()) > crate::text_limit::MAX_CELL_TEXT_CHARS {
+            let kept: usize = chars[..start_idx]
+                .iter()
+                .chain(&chars[end_idx..])
+                .map(|c| c.len_utf16())
+                .sum();
+            if kept.saturating_add(crate::text_limit::utf16_len(&new))
+                > crate::text_limit::MAX_CELL_TEXT_CHARS
+            {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    crate::text_limit::text_too_long(),
+                )));
+            }
+        }
         chars.splice(start_idx..end_idx, new.chars());
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
             chars.into_iter().collect(),
@@ -311,13 +371,7 @@ fn to_text<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<String, ExcelError> {
                 "FALSE".into()
             }
         }
-        LiteralValue::Number(f) => {
-            let mut s = f.to_string();
-            if s.ends_with(".0") {
-                s.truncate(s.len() - 2);
-            }
-            s
-        }
+        LiteralValue::Number(f) => crate::coercion::number_to_text(f),
         LiteralValue::Int(i) => i.to_string(),
         LiteralValue::Error(e) => return Err(e),
         other => other.to_string(),

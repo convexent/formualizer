@@ -20,10 +20,12 @@ fn scalar_text_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, Excel
 mod array_text; // TEXTSPLIT, VALUETOTEXT, ARRAYTOTEXT
 mod byte; // FINDB, LEFTB, LENB, MIDB, REPLACEB, RIGHTB, SEARCHB
 mod char_code_rept; // CHAR, CODE, REPT
+mod date_format; // Date and time format rendering for TEXT
 mod extended; // CLEAN, UNICHAR, UNICODE, TEXTBEFORE, TEXTAFTER, DOLLAR, FIXED
 mod find_search_exact; // FIND, SEARCH, EXACT
 mod len_left_right; // LEN, LEFT, RIGHT
 mod mid_sub_replace; // MID, SUBSTITUTE, REPLACE
+mod number_format; // Number-format rendering for TEXT
 mod trim_case_concat; // TRIM, UPPER, LOWER, PROPER, CONCAT, CONCATENATE, TEXTJOIN
 mod value_text; // VALUE, TEXT
 

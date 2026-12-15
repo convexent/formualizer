@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "formualizer"
-version = "0.9.6"
+version = "0.17.2"
 description = "Embeddable spreadsheet engine — parse, evaluate & mutate Excel workbooks at native speed"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,6 +30,9 @@ classifiers = [
     "Topic :: Text Processing :: General",
 ]
 
+[project.scripts]
+formualizer = "formualizer.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/PSU3D0/formualizer"
 Documentation = "https://docs.rs/formualizer"
@@ -45,7 +48,11 @@ dev = [
     "pytest-timeout>=2.3",
     "ruff>=0.1.0",
     "mypy>=1.0",
-    "openpyxl"
+    "openpyxl",
+    # Exercise the real bulk-ingest producers in the native Python test job.
+    "numpy",
+    "pyarrow",
+    "polars",
 ]
 
 [tool.maturin]

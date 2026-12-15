@@ -1,5 +1,5 @@
 use crate::utils::{js_error, js_error_with_cause};
-use crate::workbook::{Workbook, js_to_literal, literal_to_js};
+use crate::workbook::{Workbook, js_to_scalar_literal, literal_to_js};
 use chrono::{DateTime, Utc};
 use formualizer::eval::engine::DeterministicMode;
 use formualizer::eval::timezone::TimeZoneSpec;
@@ -21,6 +21,16 @@ pub struct SheetPortSession {
 
 #[wasm_bindgen]
 impl SheetPortSession {
+    #[wasm_bindgen(js_name = "fromManifest")]
+    pub fn from_manifest_value(
+        value: JsValue,
+        workbook: &Workbook,
+    ) -> Result<SheetPortSession, JsValue> {
+        let manifest: Manifest = serde_wasm_bindgen::from_value(value)
+            .map_err(|err| js_error(format!("manifest parse failed: {err}")))?;
+        Self::from_manifest(manifest, workbook)
+    }
+
     #[wasm_bindgen(js_name = "fromManifestYaml")]
     pub fn from_manifest_yaml(
         manifest_yaml: String,
@@ -116,6 +126,20 @@ impl SheetPortSession {
     #[wasm_bindgen(js_name = "evaluateOnce")]
     pub fn evaluate_once(&mut self, options: JsValue) -> Result<JsValue, JsValue> {
         let eval_options = parse_eval_options(options)?;
+        if self
+            .workbook
+            .driver_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
+        {
+            return Err(sheetport_error_to_js(
+                formualizer::SheetPortError::Workbook {
+                    source: formualizer::workbook::IoError::Engine(
+                        crate::workbook::recalc_job_active_error(),
+                    ),
+                },
+            ));
+        }
         let outputs =
             self.with_sheetport(move |sheetport| sheetport.evaluate_once(eval_options))?;
         snapshot_to_js(outputs.inner())
@@ -136,32 +160,31 @@ impl SheetPortSession {
         F: FnOnce(&mut formualizer::SheetPort) -> Result<T, formualizer::SheetPortError>,
     {
         let arc = self.workbook.inner_arc();
-        let mut guard = arc
-            .write()
-            .map_err(|_| js_error("failed to lock workbook"))?;
-        let bindings_clone = self.bindings.clone();
-        let mut sheetport = formualizer::SheetPort::from_bindings(&mut guard, bindings_clone)
-            .map_err(sheetport_error_to_js)?;
-        match f(&mut sheetport) {
-            Ok(value) => {
-                let (_, bindings) = sheetport.into_parts();
-                self.bindings = bindings;
-                Ok(value)
+        let mut guard = arc.try_write().map_err(crate::recalc::lock_error)?;
+        let result = (|| {
+            let bindings_clone = self.bindings.clone();
+            let mut sheetport = formualizer::SheetPort::from_bindings(&mut guard, bindings_clone)?;
+            match f(&mut sheetport) {
+                Ok(value) => {
+                    let (_, bindings) = sheetport.into_parts();
+                    self.bindings = bindings;
+                    Ok(value)
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(sheetport_error_to_js(err)),
-        }
+        })();
+        drop(guard);
+        result.map_err(sheetport_error_to_js)
     }
 }
 
 fn bind_manifest(workbook: &Workbook, manifest: Manifest) -> Result<ManifestBindings, JsValue> {
     let arc = workbook.inner_arc();
-    let mut guard = arc
-        .write()
-        .map_err(|_| js_error("failed to lock workbook"))?;
-    let sheetport =
-        formualizer::SheetPort::new(&mut guard, manifest).map_err(sheetport_error_to_js)?;
-    let (_, bindings) = sheetport.into_parts();
-    Ok(bindings)
+    let mut guard = arc.try_write().map_err(crate::recalc::lock_error)?;
+    let result =
+        formualizer::SheetPort::new(&mut guard, manifest).map(|sheetport| sheetport.into_parts().1);
+    drop(guard);
+    result.map_err(sheetport_error_to_js)
 }
 
 fn snapshot_to_js(map: &BTreeMap<String, PortValue>) -> Result<JsValue, JsValue> {
@@ -250,7 +273,7 @@ fn js_to_port_value(binding: &PortBinding, value: &JsValue) -> Result<PortValue,
     }
 
     match &binding.kind {
-        BoundPort::Scalar(_) => Ok(PortValue::Scalar(js_to_literal(value))),
+        BoundPort::Scalar(_) => Ok(PortValue::Scalar(js_to_scalar_literal(value)?)),
         BoundPort::Record(record) => {
             let obj = value
                 .clone()
@@ -271,7 +294,7 @@ fn js_to_port_value(binding: &PortBinding, value: &JsValue) -> Result<PortValue,
                     js_sys::Reflect::get(&obj, &JsValue::from_str(&field)).map_err(|err| {
                         js_error_with_cause(format!("failed to read record field `{field}`"), err)
                     })?;
-                map.insert(field, js_to_literal(&js_value));
+                map.insert(field, js_to_scalar_literal(&js_value)?);
             }
             Ok(PortValue::Record(map))
         }
@@ -288,7 +311,7 @@ fn js_to_port_value(binding: &PortBinding, value: &JsValue) -> Result<PortValue,
                     .map_err(|_| js_error(format!("range row {} must be an array", idx + 1)))?;
                 let mut row: Vec<LiteralValue> = Vec::with_capacity(row_arr.length() as usize);
                 for cell in row_arr.iter() {
-                    row.push(js_to_literal(&cell));
+                    row.push(js_to_scalar_literal(&cell)?);
                 }
                 if let Some(width) = expected_width {
                     if width != row.len() {
@@ -336,7 +359,7 @@ fn js_to_table_value(table: &TableBinding, value: &JsValue) -> Result<TableValue
                 js_sys::Reflect::get(&object, &JsValue::from_str(&column)).map_err(|err| {
                     js_error_with_cause(format!("failed to read column `{column}`"), err)
                 })?;
-            map.insert(column, js_to_literal(&cell));
+            map.insert(column, js_to_scalar_literal(&cell)?);
         }
         collected.push(TableRow::new(map));
     }
@@ -512,7 +535,10 @@ fn parse_eval_options(options: JsValue) -> Result<EvalOptions, JsValue> {
     Ok(eval)
 }
 
-fn get_optional_value(obj: &js_sys::Object, key: &str) -> Result<Option<JsValue>, JsValue> {
+pub(crate) fn get_optional_value(
+    obj: &js_sys::Object,
+    key: &str,
+) -> Result<Option<JsValue>, JsValue> {
     let value = js_sys::Reflect::get(obj, &JsValue::from_str(key))
         .map_err(|err| js_error(format!("failed to read `{key}`: {err:?}")))?;
     if value.is_undefined() || value.is_null() {
@@ -540,7 +566,7 @@ fn get_optional_number(obj: &js_sys::Object, key: &str) -> Result<Option<f64>, J
     })?))
 }
 
-fn parse_timestamp_utc(value: &JsValue) -> Result<DateTime<Utc>, JsValue> {
+pub(crate) fn parse_timestamp_utc(value: &JsValue) -> Result<DateTime<Utc>, JsValue> {
     if let Ok(date) = value.clone().dyn_into::<js_sys::Date>() {
         let millis = date.get_time();
         if !millis.is_finite() {
@@ -573,14 +599,36 @@ fn parse_timestamp_utc(value: &JsValue) -> Result<DateTime<Utc>, JsValue> {
     ))
 }
 
-fn parse_timezone_spec(value: &JsValue) -> Result<TimeZoneSpec, JsValue> {
+/// `±HH:MM` (hours 00-23, minutes 00-59) as seconds east of UTC.
+fn parse_offset_text(text: &str) -> Option<i32> {
+    let b = text.as_bytes();
+    if b.len() != 6 || !matches!(b[0], b'+' | b'-') || b[3] != b':' {
+        return None;
+    }
+    let two = |i: usize| {
+        (b[i].is_ascii_digit() && b[i + 1].is_ascii_digit())
+            .then(|| i32::from(b[i] - b'0') * 10 + i32::from(b[i + 1] - b'0'))
+    };
+    let (h, m) = (two(1)?, two(4)?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let secs = (h * 60 + m) * 60;
+    Some(if b[0] == b'-' { -secs } else { secs })
+}
+
+pub(crate) fn parse_timezone_spec(value: &JsValue) -> Result<TimeZoneSpec, JsValue> {
     if let Some(text) = value.as_string() {
         return match text.to_ascii_lowercase().as_str() {
             "utc" => Ok(TimeZoneSpec::Utc),
             "local" => Ok(TimeZoneSpec::Local),
-            _ => Err(js_error(
-                "`deterministicTimezone` must be 'utc', 'local', or an integer offset in seconds",
-            )),
+            _ => parse_offset_text(&text)
+                .map(TimeZoneSpec::FixedOffsetSeconds)
+                .ok_or_else(|| {
+                    js_error(
+                        "`deterministicTimezone` must be 'utc', 'local', '±HH:MM', or an integer offset in seconds",
+                    )
+                }),
         };
     }
 

@@ -4,18 +4,20 @@ use super::serial::create_date_normalized;
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
-use chrono::NaiveTime;
-use formualizer_common::{ExcelError, LiteralValue, date_to_serial_for, time_to_fraction};
+use formualizer_common::{ExcelError, LiteralValue, date_to_serial_for, max_excel_serial_for};
 use formualizer_macros::func_caps;
 
 fn coerce_to_int(arg: &ArgumentHandle) -> Result<i32, ExcelError> {
     let v = arg.value()?.into_literal();
     match v {
-        LiteralValue::Int(i) => Ok(i as i32),
+        LiteralValue::Int(i) => i32::try_from(i).map_err(|_| ExcelError::new_num()),
         LiteralValue::Number(f) => Ok(f.trunc() as i32),
-        LiteralValue::Text(s) => s.parse::<f64>().map(|f| f.trunc() as i32).map_err(|_| {
-            ExcelError::new_value().with_message("DATE/TIME argument is not a valid number")
-        }),
+        LiteralValue::Text(s) => crate::locale::Locale::invariant()
+            .parse_number_invariant(&s)
+            .map(|f| f.trunc() as i32)
+            .ok_or_else(|| {
+                ExcelError::new_value().with_message("DATE/TIME argument is not a valid number")
+            }),
         LiteralValue::Boolean(b) => Ok(if b { 1 } else { 0 }),
         LiteralValue::Empty => Ok(0),
         LiteralValue::Error(e) => Err(e),
@@ -66,7 +68,7 @@ pub struct DateFn;
 /// Variadic: false
 /// Signature: DATE(arg1: number@scalar, arg2: number@scalar, arg3: number@scalar)
 /// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for DateFn {
     fn propagate_format(
@@ -76,7 +78,7 @@ impl Function for DateFn {
         Some(crate::format::FormatId::DATE)
     }
 
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
 
     fn name(&self) -> &'static str {
         "DATE"
@@ -115,8 +117,18 @@ impl Function for DateFn {
             year
         };
 
-        let date = create_date_normalized(adjusted_year, month, day)?;
-        let serial = date_to_serial_for(ctx.date_system(), &date);
+        if !(0..=9999).contains(&adjusted_year) {
+            return Err(ExcelError::new_num());
+        }
+
+        // Normalize the month on the calendar and the day on the serial
+        // timeline, which includes Excel's fictitious February 29, 1900.
+        let first_of_month = create_date_normalized(adjusted_year, month, 1)?;
+        let system = ctx.date_system();
+        let serial = date_to_serial_for(system, &first_of_month) + f64::from(day) - 1.0;
+        if !(0.0..=max_excel_serial_for(system)).contains(&serial) {
+            return Err(ExcelError::new_num());
+        }
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             serial,
@@ -126,7 +138,7 @@ impl Function for DateFn {
 
 /// Returns the fractional-day serial for a time built from hour, minute, and second.
 ///
-/// `TIME` normalizes overflowing and negative components by wrapping across day boundaries.
+/// `TIME` wraps positive overflow across day boundaries and rejects a negative total.
 ///
 /// # Remarks
 /// - The result is always in the range `0.0..1.0` and represents only a time-of-day fraction.
@@ -166,7 +178,7 @@ pub struct TimeFn;
 /// Variadic: false
 /// Signature: TIME(arg1: number@scalar, arg2: number@scalar, arg3: number@scalar)
 /// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for TimeFn {
     fn propagate_format(
@@ -176,7 +188,7 @@ impl Function for TimeFn {
         Some(crate::format::FormatId::TIME)
     }
 
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
 
     fn name(&self) -> &'static str {
         "TIME"
@@ -208,32 +220,24 @@ impl Function for TimeFn {
         let minute = coerce_to_int(&args[1])?;
         let second = coerce_to_int(&args[2])?;
 
-        // Excel normalizes time values
-        let total_seconds = hour * 3600 + minute * 60 + second;
-
-        // Handle negative time by wrapping
-        let normalized_seconds = if total_seconds < 0 {
-            let days_back = (-total_seconds - 1) / 86400 + 1;
-            total_seconds + days_back * 86400
-        } else {
-            total_seconds
-        };
-
-        // Get just the time portion (modulo full days)
-        let time_seconds = normalized_seconds % 86400;
-        let hours = (time_seconds / 3600) as u32;
-        let minutes = ((time_seconds % 3600) / 60) as u32;
-        let seconds = (time_seconds % 60) as u32;
-
-        match NaiveTime::from_hms_opt(hours, minutes, seconds) {
-            Some(time) => {
-                let fraction = time_to_fraction(&time);
-                Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                    fraction,
-                )))
-            }
-            None => Err(ExcelError::new_num()),
+        // Excel accepts each component up to 32767 and returns #NUM! above
+        // it. The sum is in i64, so no i32 input can overflow it.
+        const MAX_TIME_COMPONENT: i32 = 32767;
+        if hour > MAX_TIME_COMPONENT || minute > MAX_TIME_COMPONENT || second > MAX_TIME_COMPONENT {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_num(),
+            )));
         }
+
+        let total_seconds = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+        if total_seconds < 0 {
+            return Err(ExcelError::new_num());
+        }
+
+        let fraction = (total_seconds as f64 / 86_400.0).fract();
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            fraction,
+        )))
     }
 }
 

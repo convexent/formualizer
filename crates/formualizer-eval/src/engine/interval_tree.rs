@@ -154,6 +154,33 @@ impl<T: Clone + Eq + std::hash::Hash> IntervalTree<T> {
         (node_count, value_count)
     }
 
+    /// Like [`Self::point_interval_stats`] but stops once more than `cap`
+    /// entries (point nodes plus values) have been seen: `None` means the
+    /// range holds more than `cap`, at a cost of O(cap) instead of
+    /// O(range).
+    pub(crate) fn point_interval_size_capped(
+        &self,
+        q_low: u32,
+        q_high: u32,
+        cap: usize,
+    ) -> Option<usize> {
+        if q_low > q_high {
+            return Some(0);
+        }
+        let mut seen = 0usize;
+        for (&low, nodes) in self.map.range(q_low..=q_high) {
+            for node in nodes {
+                if node.high == low {
+                    seen = seen.saturating_add(1 + node.values.len());
+                    if seen > cap {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(seen)
+    }
+
     /// Visits matching values without cloning or materializing the query.
     /// Returning `Break` from the visitor stops traversal immediately.
     pub(crate) fn visit_query(
@@ -215,6 +242,29 @@ impl<T: Clone + Eq + std::hash::Hash> IntervalTree<T> {
             return removed;
         }
         false
+    }
+
+    /// Keep only the values satisfying `keep` (empty intervals are
+    /// dropped), in one pass.
+    pub(crate) fn retain_values(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut size = 0;
+        self.map.retain(|_, nodes| {
+            nodes.retain_mut(|n| {
+                n.values.retain(&mut keep);
+                if n.values.is_empty() {
+                    false
+                } else {
+                    // Give capacity back only when most of it is unused.
+                    if n.values.len() * 4 < n.values.capacity() {
+                        n.values.shrink_to_fit();
+                    }
+                    true
+                }
+            });
+            size += nodes.len();
+            !nodes.is_empty()
+        });
+        self.size = size;
     }
 
     pub fn entry(&mut self, low: u32, high: u32) -> BTreeEntry<'_, T> {

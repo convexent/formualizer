@@ -19,6 +19,7 @@ pub use formualizer::EvalPlan
 pub use formualizer::ExcelError
 pub use formualizer::ExcelErrorExtra
 pub use formualizer::ExcelErrorKind
+pub use formualizer::ExternalLinkPolicy
 pub use formualizer::FormulaDialect
 pub use formualizer::InputUpdate
 pub use formualizer::InspectError
@@ -35,6 +36,8 @@ pub use formualizer::PortValue
 pub use formualizer::Precedent
 pub use formualizer::PrecedentOptions
 pub use formualizer::PrecedentReport
+pub use formualizer::PreservationState
+pub use formualizer::PreservationStatus
 pub use formualizer::Provenance
 pub use formualizer::RangeAddress
 pub use formualizer::RangeArea
@@ -78,6 +81,10 @@ pub use formualizer::Workbook
 pub use formualizer::WorkbookConfig
 pub use formualizer::WorkbookMode
 pub use formualizer::WorksheetHandle
+pub use formualizer::XlsxCellContent
+pub use formualizer::XlsxCellEdit
+pub use formualizer::XlsxLoadLimits
+pub use formualizer::XlsxPassReport
 pub use formualizer::XlsxRecalculateLimits
 pub use formualizer::XlsxRecalculateOptions
 pub use formualizer::XlsxRecalculateResult

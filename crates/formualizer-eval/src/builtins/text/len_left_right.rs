@@ -20,7 +20,7 @@ pub struct LenFn;
 /// Returns the number of characters in a text value.
 ///
 /// # Remarks
-/// - Counts Unicode scalar characters, not bytes.
+/// - Counts UTF-16 code units. A supplementary character counts as two.
 /// - Empty values return `0`.
 /// - Non-text values are converted to their text form before counting.
 /// - Errors are propagated unchanged.
@@ -56,10 +56,10 @@ pub struct LenFn;
 /// Variadic: false
 /// Signature: LEN(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for LenFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "LEN"
     }
@@ -76,12 +76,15 @@ impl Function for LenFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let v = scalar_text_value(&args[0])?;
         let count = match v {
-            LiteralValue::Text(s) => s.chars().count() as i64,
+            LiteralValue::Text(s) => s.encode_utf16().count() as i64,
             LiteralValue::Empty => 0,
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => other.to_string().chars().count() as i64,
+            LiteralValue::Number(f) => {
+                crate::coercion::number_to_text(f).encode_utf16().count() as i64
+            }
+            other => other.to_string().encode_utf16().count() as i64,
         };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(count)))
     }
@@ -128,10 +131,10 @@ pub struct LeftFn;
 /// Variadic: true
 /// Signature: LEFT(arg1...: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for LeftFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "LEFT"
     }
@@ -161,6 +164,7 @@ impl Function for LeftFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
+            LiteralValue::Number(f) => crate::coercion::number_to_text(f),
             other => other.to_string(),
         };
         let n: i64 = if args.len() == 2 {
@@ -222,10 +226,10 @@ pub struct RightFn;
 /// Variadic: true
 /// Signature: RIGHT(arg1...: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for RightFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "RIGHT"
     }
@@ -255,6 +259,7 @@ impl Function for RightFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
+            LiteralValue::Number(f) => crate::coercion::number_to_text(f),
             other => other.to_string(),
         };
         let n: i64 = if args.len() == 2 {

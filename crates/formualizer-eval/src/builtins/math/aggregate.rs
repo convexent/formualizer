@@ -3,11 +3,79 @@ use super::{AggregateArgument, resolve_aggregate_argument};
 use crate::args::ArgSchema;
 use crate::engine::VisibilityMaskMode;
 use crate::function::Function;
-use crate::function_contract::FunctionDependencyContract;
+use crate::function_contract::{
+    FunctionContextDependence, FunctionDependencyContract, FunctionSemanticContract,
+};
 use crate::traits::{ArgumentHandle, FunctionContext};
 use arrow_array::Array;
-use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
+#[cfg(test)]
+use formualizer_common::ExcelErrorKind;
+use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
+
+/// Add one row chunk in reading order, retaining the caller's accumulator.
+/// This order is [`crate::engine::NumericProfile::ExcelCompatible`]; another
+/// profile would choose its order here.
+/// Null selection adds +0 (the accumulator starts at +0 and cannot become -0).
+pub(crate) fn add_number_columns(
+    total: &mut f64,
+    columns: &[std::sync::Arc<arrow_array::Float64Array>],
+) {
+    if let [column] = columns {
+        if column.null_count() == 0 {
+            for &value in column.values() {
+                *total += value;
+            }
+        } else {
+            for value in column.iter() {
+                *total += value.unwrap_or(0.0);
+            }
+        }
+    } else if let Some(first) = columns.first() {
+        for row in 0..first.len() {
+            for column in columns {
+                *total += if column.is_valid(row) {
+                    column.value(row)
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+}
+
+/// Same reading-order accumulation as [`add_number_columns`], also recording
+/// `(last_prev, last_term)` for every valid numeric cell so a top-level
+/// unparenthesized `SUM` can apply Excel's `< 8` ULP cancellation snap.
+fn add_number_columns_tracked(
+    total: &mut f64,
+    last_step: &mut (f64, f64),
+    columns: &[std::sync::Arc<arrow_array::Float64Array>],
+) {
+    if let [column] = columns {
+        if column.null_count() == 0 {
+            for &value in column.values() {
+                *last_step = (*total, value);
+                *total += value;
+            }
+        } else {
+            for v in column.iter().flatten() {
+                *last_step = (*total, v);
+                *total += v;
+            }
+        }
+    } else if let Some(first) = columns.first() {
+        for row in 0..first.len() {
+            for column in columns {
+                if column.is_valid(row) {
+                    let v = column.value(row);
+                    *last_step = (*total, v);
+                    *total += v;
+                }
+            }
+        }
+    }
+}
 
 /* ─────────────────────────── SUM() ──────────────────────────── */
 
@@ -67,6 +135,14 @@ pub struct SumFn;
 impl Function for SumFn {
     func_caps!(PURE, REDUCTION, NUMERIC_ONLY, STREAM_OK, PARALLEL_ARGS);
 
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Sum)
+    }
+
+    fn is_builtin_sum(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "SUM"
     }
@@ -88,51 +164,115 @@ impl Function for SumFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut total = 0.0;
-        for arg in args {
-            match resolve_aggregate_argument(arg, ctx)? {
-                AggregateArgument::Range(view) => {
-                    // Propagate errors from range first
-                    for res in view.errors_slices() {
-                        let (_, _, err_cols) = res?;
-                        for col in err_cols {
-                            if col.null_count() < col.len() {
-                                for i in 0..col.len() {
-                                    if !col.is_null(i) {
-                                        return Ok(crate::traits::CalcValue::Scalar(
-                                            LiteralValue::Error(ExcelError::new(
-                                                crate::arrow_store::unmap_error_code(col.value(i)),
-                                            )),
-                                        ));
-                                    }
+        eval_sum_impl(args, ctx, false)
+    }
+}
+
+/// Evaluate a top-level unparenthesized `SUM(...)` call with Excel's `< 8` ULP
+/// IEEE-754 cancellation snap-to-zero rule.
+pub(crate) fn eval_sum_snapped<'a, 'b, 'c>(
+    args: &'c [ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    if let Err(e) = crate::args::validate_and_prepare_inline(
+        args,
+        &ARG_RANGE_NUM_LENIENT_ONE[..],
+        crate::args::ValidationOptions {
+            warn_only: false,
+            min_args: 0,
+        },
+    ) {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+    }
+    eval_sum_impl(args, ctx, true)
+}
+
+fn eval_sum_impl<'a, 'b, 'c>(
+    args: &'c [ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    snap_to_zero: bool,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let mut total = 0.0;
+    let mut last_step = (0.0_f64, 0.0_f64);
+    for arg in args {
+        match resolve_aggregate_argument(arg, ctx)? {
+            AggregateArgument::Range(view) => {
+                let core = view.core_sub_view();
+                // Propagate errors from core first, then uniform tails
+                for res in core.errors_slices() {
+                    let (_, _, err_cols) = res?;
+                    for col in err_cols {
+                        if col.null_count() < col.len() {
+                            for i in 0..col.len() {
+                                if !col.is_null(i) {
+                                    return Ok(crate::traits::CalcValue::Scalar(
+                                        LiteralValue::Error(ExcelError::new(
+                                            crate::arrow_store::unmap_error_code(col.value(i)),
+                                        )),
+                                    ));
                                 }
                             }
                         }
                     }
-
-                    for res in view.numbers_slices() {
-                        let (_, _, num_cols) = res?;
-                        for col in num_cols {
-                            total += arrow::compute::kernels::aggregate::sum(col.as_ref())
-                                .unwrap_or(0.0);
-                        }
-                    }
                 }
-                AggregateArgument::ReferenceError(e) => {
+                let mut tail_err: Option<ExcelError> = None;
+                view.for_each_tail_entry(|val, _| {
+                    if tail_err.is_none()
+                        && let LiteralValue::Error(e) = val
+                    {
+                        tail_err = Some(e.clone());
+                    }
+                    Ok(())
+                })?;
+                if let Some(e) = tail_err {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                AggregateArgument::Scalar(v) => match v {
-                    LiteralValue::Error(e) => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+
+                for res in core.numbers_slices() {
+                    let (_, _, num_cols) = res?;
+                    if snap_to_zero {
+                        add_number_columns_tracked(&mut total, &mut last_step, &num_cols);
+                    } else {
+                        add_number_columns(&mut total, &num_cols);
                     }
-                    v => total += coerce_num(&v)?,
-                },
+                }
+                let date_system = view.sheet().date_system;
+                view.for_each_tail_entry(|val, count| {
+                    if let Some(n) =
+                        crate::engine::range_view::range_numeric_value(val, date_system)
+                    {
+                        let delta = n * (count as f64);
+                        if snap_to_zero {
+                            last_step = (total, delta);
+                        }
+                        total += delta;
+                    }
+                    Ok(())
+                })?;
             }
+            AggregateArgument::ReferenceError(e) => {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+            }
+            AggregateArgument::Scalar(v) => match v {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                v => {
+                    let n = coerce_num(&v)?;
+                    if snap_to_zero {
+                        last_step = (total, n);
+                    }
+                    total += n;
+                }
+            },
         }
-        Ok(crate::traits::CalcValue::Scalar(
-            super::super::utils::aggregate_result(total),
-        ))
     }
+    if snap_to_zero {
+        total = crate::numeric_cmp::snap_cancellation_to_zero(last_step.0, last_step.1, total);
+    }
+    Ok(crate::traits::CalcValue::Scalar(
+        super::super::utils::aggregate_result(total),
+    ))
 }
 
 /* ─────────────────────────── COUNT() ──────────────────────────── */
@@ -193,6 +333,10 @@ pub struct CountFn;
 impl Function for CountFn {
     func_caps!(PURE, REDUCTION, NUMERIC_ONLY, STREAM_OK);
 
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Count)
+    }
+
     fn name(&self) -> &'static str {
         "COUNT"
     }
@@ -218,12 +362,22 @@ impl Function for CountFn {
         for arg in args {
             match resolve_aggregate_argument(arg, ctx)? {
                 AggregateArgument::Range(view) => {
-                    for res in view.numbers_slices() {
+                    let core = view.core_sub_view();
+                    for res in core.numbers_slices() {
                         let (_, _, num_cols) = res?;
                         for col in num_cols {
                             count += (col.len() - col.null_count()) as i64;
                         }
                     }
+                    let date_system = view.sheet().date_system;
+                    view.for_each_tail_entry(|val, cell_count| {
+                        if crate::engine::range_view::range_numeric_value(val, date_system)
+                            .is_some()
+                        {
+                            count += cell_count as i64;
+                        }
+                        Ok(())
+                    })?;
                 }
                 AggregateArgument::ReferenceError(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -309,6 +463,10 @@ pub struct AverageFn;
 impl Function for AverageFn {
     func_caps!(PURE, REDUCTION, NUMERIC_ONLY, STREAM_OK);
 
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Average)
+    }
+
     fn name(&self) -> &'static str {
         "AVERAGE"
     }
@@ -335,8 +493,9 @@ impl Function for AverageFn {
         for arg in args {
             match resolve_aggregate_argument(arg, ctx)? {
                 AggregateArgument::Range(view) => {
-                    // Propagate errors from range first
-                    for res in view.errors_slices() {
+                    let core = view.core_sub_view();
+                    // Propagate errors from core first, then uniform tails
+                    for res in core.errors_slices() {
                         let (_, _, err_cols) = res?;
                         for col in err_cols {
                             if col.null_count() < col.len() {
@@ -352,15 +511,36 @@ impl Function for AverageFn {
                             }
                         }
                     }
+                    let mut tail_err: Option<ExcelError> = None;
+                    view.for_each_tail_entry(|val, _| {
+                        if tail_err.is_none()
+                            && let LiteralValue::Error(e) = val
+                        {
+                            tail_err = Some(e.clone());
+                        }
+                        Ok(())
+                    })?;
+                    if let Some(e) = tail_err {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                    }
 
-                    for res in view.numbers_slices() {
+                    for res in core.numbers_slices() {
                         let (_, _, num_cols) = res?;
+                        add_number_columns(&mut sum, &num_cols);
                         for col in num_cols {
-                            sum += arrow::compute::kernels::aggregate::sum(col.as_ref())
-                                .unwrap_or(0.0);
                             cnt += (col.len() - col.null_count()) as i64;
                         }
                     }
+                    let date_system = view.sheet().date_system;
+                    view.for_each_tail_entry(|val, cell_count| {
+                        if let Some(n) =
+                            crate::engine::range_view::range_numeric_value(val, date_system)
+                        {
+                            sum += n * (cell_count as f64);
+                            cnt += cell_count as i64;
+                        }
+                        Ok(())
+                    })?;
                 }
                 AggregateArgument::ReferenceError(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -476,81 +656,145 @@ impl Function for SumProductFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        use crate::broadcast::{broadcast_shape, project_index};
+        use crate::engine::range_view::{TailedOperand, combined_active_dims};
 
         if args.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
         }
 
-        // Helper: materialize an argument to a 2D array of LiteralValue
-        let to_array = |ah: &ArgumentHandle<'_, 'b>| -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
-            match resolve_aggregate_argument(ah, ctx)? {
-                AggregateArgument::Range(rv) => {
-                    let mut rows: Vec<Vec<LiteralValue>> = Vec::new();
-                    rv.for_each_row(&mut |row| {
-                        rows.push(row.to_vec());
-                        Ok(())
-                    })?;
-                    Ok(rows)
-                }
-                AggregateArgument::ReferenceError(error) => Err(error),
-                AggregateArgument::Scalar(v) => Ok(match v {
-                    LiteralValue::Array(arr) => arr,
-                    other => vec![vec![other]],
-                }),
-            }
-        };
-
-        // Collect arrays and shapes
-        let mut arrays: Vec<Vec<Vec<LiteralValue>>> = Vec::with_capacity(args.len());
+        // Keep range arguments as views (avoiding dense materialization of large sparse ranges).
+        let mut operands: Vec<TailedOperand<'b>> = Vec::with_capacity(args.len());
         let mut shapes: Vec<(usize, usize)> = Vec::with_capacity(args.len());
         for a in args.iter() {
-            let arr = to_array(a)?;
-            let shape = (arr.len(), arr.first().map(|r| r.len()).unwrap_or(0));
-            arrays.push(arr);
-            shapes.push(shape);
+            let op = match resolve_aggregate_argument(a, ctx)? {
+                AggregateArgument::Range(rv) => {
+                    if let Some(error) = rv.cell_materialization_error() {
+                        return Err(error);
+                    }
+                    TailedOperand::Range(rv)
+                }
+                AggregateArgument::ReferenceError(error) => return Err(error),
+                AggregateArgument::Scalar(v) => match v {
+                    LiteralValue::Array(arr) => TailedOperand::Array(arr),
+                    other => TailedOperand::Scalar(other),
+                },
+            };
+            shapes.push(op.dims());
+            operands.push(op);
         }
 
-        // Compute broadcast target shape across all args
-        let target = match broadcast_shape(&shapes) {
-            Ok(s) => s,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
+        // An argument that is itself an error is the result, whatever the
+        // sizes of the others.
+        if let Some(TailedOperand::Scalar(LiteralValue::Error(e))) = operands
+            .iter()
+            .find(|op| matches!(op, TailedOperand::Scalar(LiteralValue::Error(_))))
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                e.clone(),
+            )));
+        }
+        // Excel multiplies arguments of exactly one size: a single row, column
+        // or value is not repeated to meet the others, so any difference is
+        // #VALUE!.
+        if shapes.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let target = shapes[0];
+
+        // SUMPRODUCT does not allocate the broadcast shape, but a column and a
+        // row broadcast to their product: bound the walk like a dense array.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            target.0,
+            target.1,
+            ctx.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+        }
+
+        let op_refs: Vec<&TailedOperand<'b>> = operands.iter().collect();
+        let (active_rows, active_cols) = combined_active_dims(target, &op_refs);
+        let token = ctx.cancellation_token();
+        let is_cancelled = || {
+            token
+                .as_ref()
+                .is_some_and(crate::engine::CancelToken::is_cancelled)
+        };
+        let mut poll = super::super::utils::CancelPoll::new(&is_cancelled);
+
+        // Like Excel, text (even "5") and booleans count as 0 unless coerced first (--A1:A5).
+        let factor = |lv: LiteralValue| -> Result<f64, ExcelError> {
+            match lv {
+                LiteralValue::Error(e) => Err(e),
+                LiteralValue::Text(_) | LiteralValue::Boolean(_) => Ok(0.0),
+                other => Ok(super::super::utils::coerce_num(&other).unwrap_or(0.0)),
             }
         };
 
-        // Iterate target shape, multiply coerced values across args, sum total
+        let tail_cols = (target.1 - active_cols) as u64;
+        let tail_rows = (target.0 - active_rows) as u64;
+
         let mut total = 0.0f64;
-        for r in 0..target.0 {
-            for c in 0..target.1 {
+        for r in 0..active_rows {
+            for c in 0..active_cols {
+                poll.advance(1)?;
                 let mut prod = 1.0f64;
-                for (arr, &shape) in arrays.iter().zip(shapes.iter()) {
-                    let (rr, cc) = project_index((r, c), shape);
-                    let lv = arr
-                        .get(rr)
-                        .and_then(|row| row.get(cc))
-                        .cloned()
-                        .unwrap_or(LiteralValue::Empty);
-                    match lv {
-                        LiteralValue::Error(e) => {
+                for op in &operands {
+                    match factor(op.get_core(r, c)) {
+                        Ok(n) => prod *= n,
+                        Err(e) => {
                             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                         }
-                        _ => match super::super::utils::coerce_num(&lv) {
-                            Ok(n) => {
-                                prod *= n;
-                            }
-                            Err(_) => {
-                                // Non-numeric -> treated as 0 in SUMPRODUCT
-                                prod *= 0.0;
-                            }
-                        },
                     }
                 }
                 total += prod;
             }
+            if tail_cols > 0 {
+                poll.advance(1)?;
+                let mut prod = 1.0f64;
+                for op in &operands {
+                    match factor(op.get_right_tail(r)) {
+                        Ok(n) => prod *= n,
+                        Err(e) => {
+                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                        }
+                    }
+                }
+                total += prod * (tail_cols as f64);
+            }
         }
+
+        if tail_rows > 0 {
+            for c in 0..active_cols {
+                poll.advance(1)?;
+                let mut prod = 1.0f64;
+                for op in &operands {
+                    match factor(op.get_bottom_tail(c)) {
+                        Ok(n) => prod *= n,
+                        Err(e) => {
+                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                        }
+                    }
+                }
+                total += prod * (tail_rows as f64);
+            }
+
+            if tail_cols > 0 {
+                poll.advance(1)?;
+                let mut prod = 1.0f64;
+                for op in &operands {
+                    match factor(op.get_corner_tail()) {
+                        Ok(n) => prod *= n,
+                        Err(e) => {
+                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                        }
+                    }
+                }
+                total += prod * ((tail_rows as f64) * (tail_cols as f64));
+            }
+        }
+
         Ok(crate::traits::CalcValue::Scalar(
             super::super::utils::aggregate_result(total),
         ))
@@ -625,10 +869,11 @@ mod tests_sumproduct {
     }
 
     #[test]
-    fn sumproduct_broadcast_scalar_over_array() {
+    fn sumproduct_does_not_repeat_a_scalar_over_an_array() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumProductFn));
         let ctx = interp(&wb);
-        // {1,2,3} * 10 => (1*10 + 2*10 + 3*10) = 60
+        // Measured in Excel 16: a single value is not repeated over the
+        // array, so {1,2,3} with 10 is #VALUE!.
         let a = arr(vec![vec![
             LiteralValue::Int(1),
             LiteralValue::Int(2),
@@ -641,17 +886,16 @@ mod tests_sumproduct {
             f.dispatch(&args, &ctx.function_context(None))
                 .unwrap()
                 .into_literal(),
-            LiteralValue::Number(60.0)
+            LiteralValue::Error(ExcelError::new_value())
         );
     }
 
     #[test]
-    fn sumproduct_2d_arrays_broadcast_rows_cols() {
+    fn sumproduct_does_not_repeat_a_row_over_rows() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumProductFn));
         let ctx = interp(&wb);
-        // A is 2x2, B is 1x2 -> broadcast B across rows
-        // A = [[1,2],[3,4]], B = [[10,20]]
-        // sum = 1*10 + 2*20 + 3*10 + 4*20 = 10 + 40 + 30 + 80 = 160
+        // Measured in Excel 16: a 2x2 and a 1x2 argument are #VALUE!; the
+        // row is not repeated.
         let a = arr(vec![
             vec![LiteralValue::Int(1), LiteralValue::Int(2)],
             vec![LiteralValue::Int(3), LiteralValue::Int(4)],
@@ -663,7 +907,7 @@ mod tests_sumproduct {
             f.dispatch(&args, &ctx.function_context(None))
                 .unwrap()
                 .into_literal(),
-            LiteralValue::Number(160.0)
+            LiteralValue::Error(ExcelError::new_value())
         );
     }
 
@@ -689,6 +933,31 @@ mod tests_sumproduct {
                 .unwrap()
                 .into_literal(),
             LiteralValue::Number(4.0)
+        );
+    }
+
+    #[test]
+    fn sumproduct_numeric_text_and_booleans_treated_as_zero() {
+        let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SumProductFn));
+        let ctx = interp(&wb);
+        // {1,"5",TRUE} * {2,2,2} => 1*2 + 0*2 + 0*2 = 2
+        let a = arr(vec![vec![
+            LiteralValue::Int(1),
+            LiteralValue::Text("5".into()),
+            LiteralValue::Boolean(true),
+        ]]);
+        let b = arr(vec![vec![
+            LiteralValue::Int(2),
+            LiteralValue::Int(2),
+            LiteralValue::Int(2),
+        ]]);
+        let args = vec![ArgumentHandle::new(&a, &ctx), ArgumentHandle::new(&b, &ctx)];
+        let f = ctx.context.get_function("", "SUMPRODUCT").unwrap();
+        assert_eq!(
+            f.dispatch(&args, &ctx.function_context(None))
+                .unwrap()
+                .into_literal(),
+            LiteralValue::Number(2.0)
         );
     }
 
@@ -843,6 +1112,33 @@ mod computed_array_tests {
     }
 
     #[test]
+    fn sequential_sum_regressions() {
+        let wb = workbook()
+            .with_cell_a1("Sheet1", "D1", LiteralValue::Number(1e16))
+            .with_cell_a1("Sheet1", "E1", LiteralValue::Number(1.0))
+            .with_cell_a1("Sheet1", "D2", LiteralValue::Number(-1e16))
+            .with_cell_a1("Sheet1", "E2", LiteralValue::Number(1.0));
+        for (formula, expected) in [
+            ("=SUM({10000000000000000;1;-10000000000000000;1})", 1.0),
+            ("=SUM(D1:E2)", 1.0),
+            ("=SUM(D1,E1:E2,D2)", 0.0),
+            ("=SUM(D1,D2:E2)", 1.0),
+            ("=SUM(D1,E1:E3,D2)", 0.0),
+            ("=AVERAGE(D1:E2)", 0.25),
+            ("=SUMIF(D1:E2,\"<>\")", 1.0),
+            ("=SUMIFS(D1:E2,D1:E2,\"<>\")", 1.0),
+            ("=AVERAGEIF(D1:E2,\"<>\")", 0.25),
+            ("=AVERAGEIFS(D1:E2,D1:E2,\"<>\")", 0.25),
+        ] {
+            assert_eq!(
+                evaluate(&wb, formula).unwrap(),
+                LiteralValue::Number(expected),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
     fn ast_aggregates_consume_computed_arrays() {
         let wb = workbook();
         let cases = [
@@ -914,7 +1210,7 @@ mod computed_array_tests {
         let wb = workbook();
         let colon = ASTNode::new(
             ASTNodeType::BinaryOp {
-                op: ":".to_string(),
+                op: formualizer_parse::BinaryOperator::Range,
                 left: Box::new(formualizer_parse::parser::parse("=A1").unwrap()),
                 right: Box::new(formualizer_parse::parser::parse("=A3").unwrap()),
             },
@@ -1063,7 +1359,7 @@ mod computed_array_tests {
             panic!("expected an error value");
         };
         assert_eq!(error.kind, kind);
-        assert_eq!(error.message.as_deref(), message);
+        assert_eq!(error.message(), message);
     }
 
     #[test]
@@ -1101,10 +1397,7 @@ mod computed_array_tests {
 
         let computed = evaluate(&wb, "=SUM(COMPUTED_FAILURE())").unwrap_err();
         assert_eq!(computed.kind, ExcelErrorKind::Num);
-        assert_eq!(
-            computed.message.as_deref(),
-            Some("computed failure sentinel")
-        );
+        assert_eq!(computed.message(), Some("computed failure sentinel"));
         assert_eq!(failure_calls.load(Ordering::SeqCst), 1);
 
         assert_exact_error_value(
@@ -1135,7 +1428,7 @@ mod computed_array_tests {
 
         let error = evaluate(&wb, "=SUM(PRETOKENIZED_RANGE())").unwrap_err();
         assert_eq!(error.kind, ExcelErrorKind::Cancelled);
-        assert_eq!(error.message, None);
+        assert_eq!(error.message(), None);
     }
 
     #[test]
@@ -1149,7 +1442,7 @@ mod computed_array_tests {
 
         let error = evaluate(&wb, "=SUM(COUNTED_ARRAY())").unwrap_err();
         assert_eq!(error.kind, ExcelErrorKind::Cancelled);
-        assert_eq!(error.message, None);
+        assert_eq!(error.message(), None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
@@ -1325,6 +1618,9 @@ mod tests_average {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum VisibilityPolicy {
     IncludeAll,
+    /// SUBTOTAL 1-11: rows a filter hides are skipped, manually hidden rows
+    /// are counted.
+    ExcludeFilterHidden,
     ExcludeManualOrFilterHidden,
 }
 
@@ -1332,6 +1628,17 @@ enum VisibilityPolicy {
 enum ErrorPolicy {
     Propagate,
     Ignore,
+}
+
+/// Which nested aggregate formulas in a range argument are skipped.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum NestedPolicy {
+    /// SUBTOTAL: cells whose formulas call SUBTOTAL.
+    SkipSubtotal,
+    /// AGGREGATE options 0-3: cells whose formulas call SUBTOTAL or AGGREGATE.
+    SkipSubtotalAndAggregate,
+    /// AGGREGATE options 4-7: nested aggregates are counted.
+    IncludeNested,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1427,13 +1734,14 @@ impl AggregateCollector {
         op: AggregateOp,
         visibility_policy: VisibilityPolicy,
         error_policy: ErrorPolicy,
+        nested: NestedPolicy,
     ) -> Result<Self, ExcelError> {
         let mut out = Self::default();
 
         for arg in args.iter().skip(start_idx) {
             match resolve_aggregate_argument(arg, ctx)? {
                 AggregateArgument::Range(view) => {
-                    out.collect_range_arg(&view, ctx, op, visibility_policy, error_policy)?;
+                    out.collect_range_arg(&view, ctx, op, visibility_policy, error_policy, nested)?;
                 }
                 AggregateArgument::ReferenceError(error) => {
                     out.consume_scalar_value(LiteralValue::Error(error), op, error_policy)?;
@@ -1454,9 +1762,13 @@ impl AggregateCollector {
         op: AggregateOp,
         visibility_policy: VisibilityPolicy,
         error_policy: ErrorPolicy,
+        nested: NestedPolicy,
     ) -> Result<(), ExcelError> {
         let visibility_mask = match visibility_policy {
             VisibilityPolicy::IncludeAll => None,
+            VisibilityPolicy::ExcludeFilterHidden => {
+                ctx.get_row_visibility_mask(view, VisibilityMaskMode::ExcludeFilterHidden)
+            }
             VisibilityPolicy::ExcludeManualOrFilterHidden => {
                 ctx.get_row_visibility_mask(view, VisibilityMaskMode::ExcludeManualOrFilterHidden)
             }
@@ -1467,6 +1779,15 @@ impl AggregateCollector {
             return Ok(());
         }
 
+        // Cells whose formulas call SUBTOTAL (or AGGREGATE) are skipped, as
+        // Excel ignores nested subtotals to avoid double counting.
+        let nested_cells = match nested {
+            NestedPolicy::SkipSubtotal => ctx.get_nested_subtotal_cells(view, false),
+            NestedPolicy::SkipSubtotalAndAggregate => ctx.get_nested_subtotal_cells(view, true),
+            NestedPolicy::IncludeNested => None,
+        }
+        .filter(|cells| !cells.is_empty());
+
         for chunk in view.iter_row_chunks() {
             let chunk = chunk?;
             for row_offset in 0..chunk.row_len {
@@ -1476,8 +1797,21 @@ impl AggregateCollector {
                 }
 
                 for col in 0..cols {
-                    // Phase-1 contract: nested SUBTOTAL/AGGREGATE exclusion is deferred.
-                    // Nested aggregate results are treated as ordinary scalar values.
+                    if nested_cells.as_ref().is_some_and(|cells| {
+                        cells
+                            .binary_search_by(|&(c, lo, hi)| {
+                                c.cmp(&col).then(if hi < rel_row {
+                                    std::cmp::Ordering::Less
+                                } else if lo > rel_row {
+                                    std::cmp::Ordering::Greater
+                                } else {
+                                    std::cmp::Ordering::Equal
+                                })
+                            })
+                            .is_ok()
+                    }) {
+                        continue;
+                    }
                     self.consume_range_value(view.get_cell(rel_row, col), op, error_policy)?;
                 }
             }
@@ -1648,6 +1982,21 @@ impl AggregateCollector {
     }
 }
 
+/// SUBTOTAL and AGGREGATE read row visibility and whether referenced cells
+/// hold nested subtotals, besides the referenced values. Value edits reach
+/// them through ordinary dependencies; the engine dirties them when row
+/// visibility changes (`DependencyGraph::mark_row_visibility_readers_dirty`).
+/// The workbook-metadata context keeps them off projected template read
+/// summaries, which model only the referenced cells; their dependencies come
+/// from the per-formula summary.
+fn row_visibility_contract(
+    precision: Option<FunctionDependencyContract>,
+) -> FunctionSemanticContract {
+    let mut contract = FunctionSemanticContract::trusted_builtin_default(precision);
+    contract.context = FunctionContextDependence::WorkbookMetadata;
+    contract
+}
+
 #[derive(Debug)]
 pub struct SubtotalFn;
 
@@ -1659,13 +2008,17 @@ pub struct SubtotalFn;
 /// Variadic: true
 /// Signature: SUBTOTAL(arg1...: number@range)
 /// Arg schema: arg1{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
-/// Caps: VOLATILE, REDUCTION, NUMERIC_ONLY, STREAM_OK
+/// Caps: REDUCTION, NUMERIC_ONLY, STREAM_OK
 /// [formualizer-docgen:schema:end]
 impl Function for SubtotalFn {
-    func_caps!(VOLATILE, REDUCTION, NUMERIC_ONLY, STREAM_OK);
+    func_caps!(REDUCTION, NUMERIC_ONLY, STREAM_OK);
 
     fn name(&self) -> &'static str {
         "SUBTOTAL"
+    }
+
+    fn semantic_contract(&self, arity: usize) -> Option<FunctionSemanticContract> {
+        Some(row_visibility_contract(self.dependency_contract(arity)))
     }
 
     fn min_args(&self) -> usize {
@@ -1696,8 +2049,10 @@ impl Function for SubtotalFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
+        // Rows a filter hides are skipped for every function number, as in
+        // Excel; 101-111 also skip manually hidden rows.
         let (mapped_code, visibility) = if (1..=11).contains(&function_num) {
-            (function_num, VisibilityPolicy::IncludeAll)
+            (function_num, VisibilityPolicy::ExcludeFilterHidden)
         } else if (101..=111).contains(&function_num) {
             (
                 function_num - 100,
@@ -1722,6 +2077,7 @@ impl Function for SubtotalFn {
             op,
             visibility,
             ErrorPolicy::Propagate,
+            NestedPolicy::SkipSubtotal,
         ) {
             Ok(c) => c,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
@@ -1734,6 +2090,14 @@ impl Function for SubtotalFn {
 #[derive(Debug)]
 pub struct AggregateFn;
 
+/// Aggregates references with options for hidden rows, errors and nested totals.
+///
+/// # Remarks
+/// - Function numbers 1–11 select the same operations as SUBTOTAL.
+/// - Function numbers 12 and 13 select MEDIAN and MODE.SNGL.
+/// - Function numbers 14–19 take a fourth argument for the rank, percentile, or quartile.
+/// - Options 0–7 control whether to include hidden rows, errors, and nested totals.
+///
 /// [formualizer-docgen:schema:start]
 /// Name: AGGREGATE
 /// Type: AggregateFn
@@ -1742,13 +2106,17 @@ pub struct AggregateFn;
 /// Variadic: true
 /// Signature: AGGREGATE(arg1...: number@range)
 /// Arg schema: arg1{kinds=number,required=true,shape=range,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
-/// Caps: VOLATILE, REDUCTION, NUMERIC_ONLY, STREAM_OK
+/// Caps: REDUCTION, NUMERIC_ONLY, STREAM_OK
 /// [formualizer-docgen:schema:end]
 impl Function for AggregateFn {
-    func_caps!(VOLATILE, REDUCTION, NUMERIC_ONLY, STREAM_OK);
+    func_caps!(REDUCTION, NUMERIC_ONLY, STREAM_OK);
 
     fn name(&self) -> &'static str {
         "AGGREGATE"
+    }
+
+    fn semantic_contract(&self, arity: usize) -> Option<FunctionSemanticContract> {
+        Some(row_visibility_contract(self.dependency_contract(arity)))
     }
 
     fn min_args(&self) -> usize {
@@ -1779,54 +2147,98 @@ impl Function for AggregateFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        let op = if (1..=11).contains(&function_num) {
-            aggregate_op_from_function_num(function_num)
-                .expect("validated AGGREGATE function_num maps to operation")
-        } else if (12..=19).contains(&function_num) {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::NImpl),
-            )));
-        } else {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        };
-
         let options = match parse_strict_int_arg(&args[1]) {
-            Ok(v) => v,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
-        let (visibility, error_policy) = match options {
-            0 => (VisibilityPolicy::IncludeAll, ErrorPolicy::Propagate),
-            1 => (
-                VisibilityPolicy::ExcludeManualOrFilterHidden,
-                ErrorPolicy::Propagate,
-            ),
-            2 => (VisibilityPolicy::IncludeAll, ErrorPolicy::Ignore),
-            3 => (
-                VisibilityPolicy::ExcludeManualOrFilterHidden,
-                ErrorPolicy::Ignore,
-            ),
-            4..=7 => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::NImpl),
-                )));
-            }
-            _ => {
+            Ok(v) if (0..=7).contains(&v) => v,
+            Ok(_) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new_value(),
                 )));
             }
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+        };
+        let array_form = function_num >= 14;
+        if !(1..=19).contains(&function_num)
+            || (array_form && (args.len() != 4 || args[3].is_omitted()))
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let op = aggregate_op_from_function_num(function_num);
+
+        // Options 0-3 skip nested SUBTOTAL and AGGREGATE cells; 4-7 count
+        // them. Odd options skip hidden rows, 2-3 and 6-7 skip errors.
+        let visibility = if options % 2 == 1 {
+            VisibilityPolicy::ExcludeManualOrFilterHidden
+        } else {
+            VisibilityPolicy::IncludeAll
+        };
+        let error_policy = if matches!(options, 2 | 3 | 6 | 7) {
+            ErrorPolicy::Ignore
+        } else {
+            ErrorPolicy::Propagate
+        };
+        let nested = if options <= 3 {
+            NestedPolicy::SkipSubtotalAndAggregate
+        } else {
+            NestedPolicy::IncludeNested
         };
 
-        let collected =
-            match AggregateCollector::collect_args(args, 2, ctx, op, visibility, error_policy) {
-                Ok(c) => c,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+        let data_args = if array_form { &args[..3] } else { args };
+        let result = (|| {
+            let mut collected = AggregateCollector::collect_args(
+                data_args,
+                2,
+                ctx,
+                op.unwrap_or(AggregateOp::Sum),
+                visibility,
+                error_policy,
+                nested,
+            )?;
+            if let Some(op) = op {
+                return Ok(collected.finalize(op));
+            }
+            let k = if array_form {
+                Some(coerce_num(&crate::builtins::stats::scalar_like_value(
+                    &args[3],
+                )?)?)
+            } else {
+                None
             };
+            let result = aggregate_order_statistic(function_num, &mut collected.numeric_values, k)?;
+            Ok(super::super::utils::aggregate_result(result))
+        })();
+        Ok(crate::traits::CalcValue::Scalar(
+            result.unwrap_or_else(LiteralValue::Error),
+        ))
+    }
+}
 
-        Ok(crate::traits::CalcValue::Scalar(collected.finalize(op)))
+fn aggregate_order_statistic(
+    function_num: i32,
+    nums: &mut [f64],
+    k: Option<f64>,
+) -> Result<f64, ExcelError> {
+    use crate::builtins::stats::{
+        median, mode_single, nth_smallest, percentile_exc, percentile_inc,
+    };
+
+    if let Some(k) = k {
+        let n = nums.len();
+        let index = k.trunc();
+        match function_num {
+            14 if index >= 1.0 && index <= n as f64 => Ok(nth_smallest(nums, n - index as usize)),
+            15 if index >= 1.0 && index <= n as f64 => Ok(nth_smallest(nums, index as usize - 1)),
+            16 => percentile_inc(nums, k),
+            17 if (0.0..=4.0).contains(&index) => percentile_inc(nums, index / 4.0),
+            18 => percentile_exc(nums, k),
+            19 if (1.0..=3.0).contains(&index) => percentile_exc(nums, index / 4.0),
+            _ => Err(ExcelError::new_num()),
+        }
+    } else if function_num == 12 {
+        median(nums)
+    } else {
+        mode_single(nums)
     }
 }
 
@@ -2034,24 +2446,36 @@ mod tests_subtotal_aggregate {
     }
 
     #[test]
-    fn aggregate_unsupported_option_returns_nimpl() {
+    fn aggregate_options_four_to_seven_count_values() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AggregateFn));
         let ctx = interp(&wb);
+        let values = || {
+            lit(LiteralValue::Array(vec![vec![
+                LiteralValue::Int(1),
+                LiteralValue::Error(ExcelError::new_div()),
+                LiteralValue::Int(3),
+            ]]))
+        };
+        let run = |option: i64| {
+            dispatch(
+                &ctx,
+                "AGGREGATE",
+                &[
+                    lit(LiteralValue::Int(9)),
+                    lit(LiteralValue::Int(option)),
+                    values(),
+                ],
+            )
+        };
 
-        let out = dispatch(
-            &ctx,
-            "AGGREGATE",
-            &[
-                lit(LiteralValue::Int(9)),
-                lit(LiteralValue::Int(4)),
-                lit(LiteralValue::Array(vec![vec![LiteralValue::Int(1)]])),
-            ],
-        );
-        assert_error_kind(out, ExcelErrorKind::NImpl);
+        assert_error_kind(run(4), ExcelErrorKind::Div);
+        assert_error_kind(run(5), ExcelErrorKind::Div);
+        assert_num_close(run(6), 4.0);
+        assert_num_close(run(7), 4.0);
     }
 
     #[test]
-    fn aggregate_unsupported_function_num_returns_nimpl() {
+    fn aggregate_median_accepts_an_array() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(AggregateFn));
         let ctx = interp(&wb);
 
@@ -2064,7 +2488,7 @@ mod tests_subtotal_aggregate {
                 lit(LiteralValue::Array(vec![vec![LiteralValue::Int(1)]])),
             ],
         );
-        assert_error_kind(out, ExcelErrorKind::NImpl);
+        assert_eq!(out, LiteralValue::Number(1.0));
     }
 }
 

@@ -1,23 +1,56 @@
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::function::{FnCaps, Function, FunctionResolution};
+use crate::function_contract::{FunctionContextDependence, FunctionSemanticContract};
 use crate::traits::{ArgumentHandle, FunctionContext};
-use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
+use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue, PackedSheetCell};
 use formualizer_parse::parser::ReferenceType;
 
-fn number_strict_scalar() -> ArgSchema {
+fn position_scalar() -> ArgSchema {
     ArgSchema {
         kinds: smallvec::smallvec![ArgKind::Number],
         required: true,
         by_ref: false,
         shape: ShapeKind::Scalar,
-        coercion: CoercionPolicy::NumberStrict,
+        coercion: CoercionPolicy::NumberLenientText,
         max: None,
         repeating: None,
         default: None,
     }
 }
 
+/// Excel's sheet limits (1,048,576 rows, 16,384 columns), taken from the packed
+/// cell layout.
+const SHEET_MAX_ROWS: i64 = PackedSheetCell::MAX_ROW0 as i64 + 1;
+const SHEET_MAX_COLS: i64 = PackedSheetCell::MAX_COL0 as i64 + 1;
+
+/// Coerce an INDEX/OFFSET position or size argument as Excel does.
+///
+/// Numbers truncate toward zero, a blank is 0, `TRUE`/`FALSE` are 1/0 and
+/// numeric text (`"2"`, `" 2 "`, `"1e0"`, `"50%"`) is parsed. Any other text,
+/// including a non-finite spelling such as `"inf"`, is `#VALUE!`; an error
+/// value passes through unchanged. Out-of-range magnitudes saturate, so the
+/// callers' bounds checks turn them into `#REF!`.
+fn position_argument(value: &LiteralValue) -> Result<i64, ExcelError> {
+    let number = crate::coercion::to_number_lenient(value)?;
+    if !number.is_finite() {
+        return Err(ExcelError::new(ExcelErrorKind::Value));
+    }
+    Ok(number.trunc() as i64)
+}
+
+/// A non-negative position as a `usize`, if it is at most `len`.
+///
+/// Converts with `usize::try_from` rather than `as`, so a position of 2^32 or
+/// more cannot truncate back into range on 32-bit targets (wasm32).
+fn position_within(position: i64, len: usize) -> Option<usize> {
+    usize::try_from(position).ok().filter(|&p| p <= len)
+}
+
 fn arg_byref_array() -> Vec<ArgSchema> {
+    let optional_position = ArgSchema {
+        required: false,
+        ..position_scalar()
+    };
     vec![
         // Accept both references and array literals
         ArgSchema {
@@ -30,18 +63,11 @@ fn arg_byref_array() -> Vec<ArgSchema> {
             repeating: None,
             default: None,
         },
-        number_strict_scalar(),
+        position_scalar(),
         // Column is optional for 1D arrays
-        ArgSchema {
-            kinds: smallvec::smallvec![ArgKind::Number],
-            required: false,
-            by_ref: false,
-            shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberStrict,
-            max: None,
-            repeating: None,
-            default: None,
-        },
+        optional_position.clone(),
+        // Area defaults to the first region of a reference union.
+        optional_position,
     ]
 }
 
@@ -57,15 +83,15 @@ fn arg_byref_reference() -> Vec<ArgSchema> {
             repeating: None,
             default: None,
         },
-        number_strict_scalar(),
-        number_strict_scalar(),
+        position_scalar(),
+        position_scalar(),
         ArgSchema {
             // height optional
             kinds: smallvec::smallvec![ArgKind::Number],
             required: false,
             by_ref: false,
             shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberStrict,
+            coercion: CoercionPolicy::NumberLenientText,
             max: None,
             repeating: None,
             default: None,
@@ -76,7 +102,7 @@ fn arg_byref_reference() -> Vec<ArgSchema> {
             required: false,
             by_ref: false,
             shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberStrict,
+            coercion: CoercionPolicy::NumberLenientText,
             max: None,
             repeating: None,
             default: None,
@@ -84,17 +110,46 @@ fn arg_byref_reference() -> Vec<ArgSchema> {
     ]
 }
 
-/// Resolve a reference's concrete 1-based inclusive bounds as
-/// `(sheet, start_row, start_col, end_row, end_col)`.
+/// Concrete 1-based inclusive bounds `(sheet, start_row, start_col, end_row, end_col)`.
+type ReferenceBounds = (Option<String>, u32, u32, u32, u32);
+
+/// Convert a resolved `RangeView` (absolute, 0-based) into 1-based bounds on
+/// `sheet`. An empty view yields `#REF!`.
+fn view_bounds(
+    view: &crate::engine::range_view::RangeView<'_>,
+    sheet: Option<String>,
+) -> Result<ReferenceBounds, ExcelError> {
+    if view.is_empty() {
+        return Err(ExcelError::new(ExcelErrorKind::Ref));
+    }
+    Ok((
+        sheet,
+        view.start_row() as u32 + 1,
+        view.start_col() as u32 + 1,
+        view.end_row() as u32 + 1,
+        view.end_col() as u32 + 1,
+    ))
+}
+
+/// Resolve a reference's concrete 1-based inclusive bounds.
 ///
 /// Fully bounded ranges use their declared bounds directly. Unbounded
 /// whole-column/whole-row (or open-ended) ranges are clamped to the used
 /// region via `ctx.resolve_range_view`, mirroring how MATCH/VLOOKUP resolve
-/// the same references. An empty resolved view yields `#REF!`.
+/// the same references. A defined name resolves through the same call and
+/// takes the sheet and bounds of the region it names. An empty resolved view
+/// yields `#REF!`.
+///
+/// `Ok(None)` means the reference is a defined name that does not name a
+/// sheet region: a constant (`=5`), an array constant, a formula, or a name
+/// supplied by an external resolver. `resolve_range_view` materialises those
+/// into an owned view on a temporary backing sheet, whose coordinates are not
+/// cell addresses, so there are no bounds to return. Callers decide what that
+/// means (INDEX indexes the name's value; OFFSET answers `#VALUE!`).
 fn resolve_reference_bounds<'b>(
     ctx: &dyn FunctionContext<'b>,
     base: &ReferenceType,
-) -> Result<(Option<String>, u32, u32, u32, u32), ExcelError> {
+) -> Result<Option<ReferenceBounds>, ExcelError> {
     match base {
         ReferenceType::Range {
             sheet,
@@ -107,25 +162,67 @@ fn resolve_reference_bounds<'b>(
             if let (Some(sr), Some(sc), Some(er), Some(ec)) =
                 (start_row, start_col, end_row, end_col)
             {
-                return Ok((sheet.clone(), *sr, *sc, *er, *ec));
+                return Ok(Some((sheet.clone(), *sr, *sc, *er, *ec)));
             }
             let rv = ctx.resolve_range_view(base, ctx.current_sheet())?;
-            if rv.is_empty() {
-                return Err(ExcelError::new(ExcelErrorKind::Ref));
-            }
-            // RangeView exposes absolute 0-based coordinates; ReferenceType is 1-based.
-            Ok((
-                sheet.clone(),
-                rv.start_row() as u32 + 1,
-                rv.start_col() as u32 + 1,
-                rv.end_row() as u32 + 1,
-                rv.end_col() as u32 + 1,
-            ))
+            view_bounds(&rv, sheet.clone()).map(Some)
         }
         ReferenceType::Cell {
             sheet, row, col, ..
-        } => Ok((sheet.clone(), *row, *col, *row, *col)),
+        } => Ok(Some((sheet.clone(), *row, *col, *row, *col))),
+        ReferenceType::NamedRange(_) => {
+            let rv = ctx.resolve_range_view(base, ctx.current_sheet())?;
+            if !rv.is_sheet_backed() {
+                return Ok(None);
+            }
+            let sheet = Some(rv.sheet_name().to_string());
+            view_bounds(&rv, sheet).map(Some)
+        }
         _ => Err(ExcelError::new(ExcelErrorKind::Ref)),
+    }
+}
+
+#[derive(Debug)]
+struct AreasFn;
+
+impl Function for AreasFn {
+    fn name(&self) -> &'static str {
+        "AREAS"
+    }
+
+    fn min_args(&self) -> usize {
+        1
+    }
+
+    fn arg_schema(&self) -> &'static [ArgSchema] {
+        &crate::builtins::utils::ARG_ANY_ONE
+    }
+
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        self.eval(args, ctx)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if args.len() != 1 {
+            return Err(ExcelError::new_value());
+        }
+        let count = if let Some(areas) = args[0].operator_areas() {
+            areas?.len()
+        } else {
+            args[0].as_reference_or_eval()?;
+            1
+        };
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            count as f64,
+        )))
     }
 }
 
@@ -140,12 +237,22 @@ impl IndexFn {
         match arg.value()? {
             crate::traits::CalcValue::Range(_)
             | crate::traits::CalcValue::Scalar(LiteralValue::Array(_)) => Ok(None),
-            value => match value.into_literal() {
-                LiteralValue::Number(number) => Ok(Some(number as i64)),
-                LiteralValue::Int(integer) => Ok(Some(integer)),
-                _ => Err(ExcelError::new(ExcelErrorKind::Value)),
-            },
+            value => position_argument(&value.into_literal()).map(Some),
         }
+    }
+
+    fn area_argument(args: &[ArgumentHandle<'_, '_>]) -> Result<usize, ExcelError> {
+        if args.len() > 4 {
+            return Err(ExcelError::new_value());
+        }
+        let Some(area) = args.get(3).filter(|area| !area.is_omitted()) else {
+            return Ok(0);
+        };
+        let value = position_argument(&area.value()?.into_literal())?;
+        value
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| ExcelError::new(ExcelErrorKind::Ref))
     }
 
     fn bounded_dimensions(base: &ReferenceType) -> Option<(u32, u32)> {
@@ -219,8 +326,12 @@ impl IndexFn {
             None
         };
 
+        let base = crate::reference::bounded_whole_axis(&base, None).unwrap_or(base);
         let (sheet, sr, sc, er, ec) = match resolve_reference_bounds(ctx, &base) {
-            Ok(bounds) => bounds,
+            Ok(Some(bounds)) => bounds,
+            // A name bound to a value rather than a sheet region: let `eval`
+            // index its value (`INDEX(K,1)` with `K` defined as `=5` is `5`).
+            Ok(None) => return None,
             Err(error) => return Some(Err(error)),
         };
         let (row, col) = match explicit_col {
@@ -229,6 +340,11 @@ impl IndexFn {
             None => (position, 1),
         };
         if row < 0 || col < 0 {
+            return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
+        }
+        // Compare in i64 before narrowing, so a saturated or very large index
+        // cannot wrap back into the range.
+        if row > i64::from(er - sr) + 1 || col > i64::from(ec - sc) + 1 {
             return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
         }
         let range_ref = |sheet, sr, sc, er, ec| ReferenceType::Range {
@@ -354,10 +470,14 @@ impl IndexFn {
 /// - If `column_num` is omitted for a single-row or single-column input, `row_num` selects the
 ///   position along that 1D vector.
 /// - For rectangular 2D inputs, omitted `column_num` defaults to the first column.
+/// - For a reference union, optional `area_num` selects a 1-based area and defaults to 1.
+///   An area number outside the union returns `#REF!`.
 /// - A `row_num` or `column_num` of `0` selects the entire column or row respectively
 ///   (both `0` selects the whole range), matching Excel.
-/// - Negative or out-of-bounds indexes return `#REF!`.
-/// - Non-numeric index arguments return `#VALUE!`.
+/// - Negative or out-of-bounds indexes return `#REF!`. Excel returns `#VALUE!` for a negative
+///   index; this implementation does not match that yet.
+/// - Index arguments coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
+///   parsed; other text returns `#VALUE!`.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -392,7 +512,7 @@ impl IndexFn {
 ///   - q: "How does INDEX behave when column_num is omitted?"
 ///     a: "For single-row or single-column inputs, row_num selects the position along that vector; for 2D inputs, omitted column_num defaults to the first column."
 ///   - q: "Which errors indicate bad indexes?"
-///     a: "Non-numeric index arguments return #VALUE!. A 0 row_num/column_num selects an entire column/row (Excel behavior); negative or out-of-bounds indexes return #REF!."
+///     a: "Text that is not a number returns #VALUE! (a blank index is 0, TRUE is 1, numeric text is parsed). A 0 row_num/column_num selects an entire column/row (Excel behavior); negative or out-of-bounds indexes return #REF!."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: INDEX
@@ -401,7 +521,7 @@ impl IndexFn {
 /// Max args: 3
 /// Variadic: false
 /// Signature: INDEX(arg1: any@range, arg2: number@scalar, arg3?: number@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
 /// Caps: PURE, RETURNS_REFERENCE
 /// [formualizer-docgen:schema:end]
 impl Function for IndexFn {
@@ -415,8 +535,8 @@ impl Function for IndexFn {
         2
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_byref_array);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_byref_array);
         &SCHEMA
     }
 
@@ -425,6 +545,9 @@ impl Function for IndexFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if args.first().is_some_and(|arg| arg.has_reference_operator()) || args.len() == 4 {
+            return self.eval(args, ctx);
+        }
         if let Some(value) = Self::precise_dispatch(self, args, ctx) {
             return Ok(value);
         }
@@ -439,12 +562,38 @@ impl Function for IndexFn {
         if args.len() < 2 {
             return Some(Err(ExcelError::new(ExcelErrorKind::Value)));
         }
+        if let Some(areas) = args[0].operator_areas() {
+            let base = (|| {
+                let areas = areas?;
+                let area = Self::area_argument(args)?;
+                areas
+                    .into_iter()
+                    .nth(area)
+                    .ok_or_else(|| ExcelError::new(ExcelErrorKind::Ref))
+            })();
+            return match base {
+                Ok(base) => Self::reference_from_base(args, ctx, base),
+                Err(error) => Some(Err(error)),
+            };
+        }
+        if args.len() == 4 {
+            match Self::area_argument(args) {
+                Ok(0) => {}
+                Ok(_) => return Some(Err(ExcelError::new(ExcelErrorKind::Ref))),
+                Err(error) => return Some(Err(error)),
+            }
+        }
         let base = match args[0].resolve_reference_or_value() {
             Ok(FunctionResolution::Reference(reference)) => reference,
             Ok(FunctionResolution::ReferenceError(_) | FunctionResolution::Value(_)) | Err(_) => {
                 return None;
             }
         };
+        // An external range served from a source has no worksheet position:
+        // index its values. An unbound one keeps the reference path.
+        if matches!(base, ReferenceType::External(_)) && args[0].value().is_ok() {
+            return None;
+        }
         Self::reference_from_base(args, ctx, base)
     }
 
@@ -478,13 +627,10 @@ impl Function for IndexFn {
             let index = if args[1].is_omitted() {
                 0
             } else {
-                match args[1].value()?.into_literal() {
-                    LiteralValue::Number(n) => n as i64,
-                    LiteralValue::Int(i) => i,
-                    _ => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new(ExcelErrorKind::Value),
-                        )));
+                match position_argument(&args[1].value()?.into_literal()) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
                     }
                 }
             };
@@ -494,12 +640,11 @@ impl Function for IndexFn {
                 Some(if args[2].is_omitted() {
                     0
                 } else {
-                    match args[2].value()?.into_literal() {
-                        LiteralValue::Number(n) => n as i64,
-                        LiteralValue::Int(i) => i,
-                        _ => {
+                    match position_argument(&args[2].value()?.into_literal()) {
+                        Ok(column) => column,
+                        Err(error) => {
                             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                ExcelError::new(ExcelErrorKind::Value),
+                                error,
                             )));
                         }
                     }
@@ -549,10 +694,10 @@ impl Function for IndexFn {
                     return Ok(as_range(table));
                 }
                 // INDEX(array, r, 0) -> the entire row r (scalar for a single-column array).
-                if row as usize > nrows {
+                let Some(r) = position_within(row, nrows) else {
                     return Ok(ref_err());
-                }
-                let r = &table[row as usize - 1];
+                };
+                let r = &table[r - 1];
                 if ncols == 1 {
                     return Ok(crate::traits::CalcValue::Scalar(
                         r.first().cloned().unwrap_or(LiteralValue::Empty),
@@ -562,10 +707,10 @@ impl Function for IndexFn {
             }
             if row == 0 {
                 // INDEX(array, 0, c) -> the entire column c (scalar for a single-row array).
-                if col as usize > ncols {
+                let Some(c) = position_within(col, ncols) else {
                     return Ok(ref_err());
-                }
-                let cidx = col as usize - 1;
+                };
+                let cidx = c - 1;
                 if single_row {
                     return Ok(crate::traits::CalcValue::Scalar(
                         table[0].get(cidx).cloned().unwrap_or(LiteralValue::Empty),
@@ -579,17 +724,28 @@ impl Function for IndexFn {
             }
 
             // 1-based positive indexing.
-            if row as usize > nrows || col as usize > ncols {
+            let (Some(r), Some(c)) = (position_within(row, nrows), position_within(col, ncols))
+            else {
                 return Ok(ref_err());
-            }
+            };
             let val = table
-                .get(row as usize - 1)
-                .and_then(|r| r.get(col as usize - 1))
+                .get(r - 1)
+                .and_then(|row| row.get(c - 1))
                 .cloned()
                 .unwrap_or_else(|| LiteralValue::Error(ExcelError::new(ExcelErrorKind::Ref)));
             Ok(crate::traits::CalcValue::Scalar(val))
         }
     }
+}
+
+/// Inclusive bounds for a signed dimension starting at the shifted anchor.
+fn offset_axis(anchor: i64, size: i64, limit: i64) -> Option<(i64, i64)> {
+    let (first, last) = match size.cmp(&0) {
+        std::cmp::Ordering::Less => (anchor.saturating_add(size + 1), anchor),
+        std::cmp::Ordering::Greater => (anchor, anchor.saturating_add(size - 1)),
+        std::cmp::Ordering::Equal => return None,
+    };
+    (first >= 1 && last <= limit).then_some((first, last))
 }
 
 #[derive(Debug)]
@@ -603,15 +759,17 @@ pub struct OffsetFn;
 /// # Remarks
 /// - `rows` and `cols` shift from the top-left of `reference`.
 /// - If omitted, `height` and `width` default to the original reference size.
-/// - Non-positive target coordinates or dimensions return `#REF!`.
-/// - Non-numeric offset/size inputs return `#VALUE!`.
+/// - Negative `height` or `width` extends upward or leftward from the shifted cell,
+///   including that cell.
+/// - A zero dimension or a range outside the sheet returns `#REF!`.
+/// - Offset/size inputs coerce like Excel: a blank is `0`, `TRUE` is `1` and numeric text is
+///   parsed; other text returns `#VALUE!`.
 /// - In value context, a 1x1 result returns a scalar; larger results spill as an array.
 ///
 /// # Examples
 /// ```yaml,sandbox
 /// title: "Move one row down and one column right"
 /// grid:
-///   A1: 10
 ///   B2: 42
 /// formula: '=OFFSET(A1,1,1)'
 /// expected: 42
@@ -620,10 +778,8 @@ pub struct OffsetFn;
 /// ```yaml,sandbox
 /// title: "Offset and resize a range"
 /// grid:
-///   A1: 1
 ///   A2: 2
 ///   A3: 3
-///   B1: 4
 ///   B2: 5
 ///   B3: 6
 /// formula: '=SUM(OFFSET(A1,1,0,2,2))'
@@ -639,7 +795,7 @@ pub struct OffsetFn;
 ///   - q: "What defaults are used when height and width are omitted?"
 ///     a: "OFFSET keeps the source reference size, then applies the row/column shift to that same-sized block."
 ///   - q: "When does OFFSET return #REF!?"
-///     a: "It returns #REF! if the shifted start goes to row/column <= 0 or if requested height/width are non-positive."
+///     a: "It returns #REF! when height or width is zero or when a result lies outside the sheet."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: OFFSET
@@ -648,7 +804,7 @@ pub struct OffsetFn;
 /// Max args: 5
 /// Variadic: false
 /// Signature: OFFSET(arg1: range@range, arg2: number@scalar, arg3: number@scalar, arg4?: number@scalar, arg5?: number@scalar)
-/// Arg schema: arg1{kinds=range,required=true,shape=range,by_ref=true,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}; arg3{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}; arg4{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}; arg5{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}
+/// Arg schema: arg1{kinds=range,required=true,shape=range,by_ref=true,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg4{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg5{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
 /// Caps: PURE, VOLATILE, RETURNS_REFERENCE, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for OffsetFn {
@@ -663,8 +819,8 @@ impl Function for OffsetFn {
         3
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_byref_reference);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_byref_reference);
         &SCHEMA
     }
 
@@ -680,64 +836,60 @@ impl Function for OffsetFn {
             Ok(r) => r,
             Err(e) => return Some(Err(e)),
         };
-        let dr = match args[1].value() {
-            Ok(cv) => match cv.into_literal() {
-                LiteralValue::Number(n) => n as i64,
-                LiteralValue::Int(i) => i,
-                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-            },
+        let numeric_argument = |argument: &ArgumentHandle<'a, 'b>| {
+            position_argument(&argument.value()?.into_literal())
+        };
+        let dr = match numeric_argument(&args[1]) {
+            Ok(value) => value,
             Err(e) => return Some(Err(e)),
         };
-        let dc = match args[2].value() {
-            Ok(cv) => match cv.into_literal() {
-                LiteralValue::Number(n) => n as i64,
-                LiteralValue::Int(i) => i,
-                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-            },
+        let dc = match numeric_argument(&args[2]) {
+            Ok(value) => value,
             Err(e) => return Some(Err(e)),
         };
 
         // Unbounded ranges (e.g. B:B, 2:2) are clamped to the used region
         // instead of erroring.
         let (sheet, sr, sc, er, ec) = match resolve_reference_bounds(ctx, &base) {
-            Ok(bounds) => bounds,
+            Ok(Some(bounds)) => bounds,
+            // A name bound to a value rather than a sheet region has no cells
+            // to offset from; Excel answers `#VALUE!`.
+            Ok(None) => {
+                return Some(Err(ExcelError::new(ExcelErrorKind::Value)
+                    .with_message("OFFSET reference is a name bound to a value")));
+            }
             Err(e) => return Some(Err(e)),
         };
 
-        let nsr = (sr as i64) + dr;
-        let nsc = (sc as i64) + dc;
+        // Saturating: a huge offset lands past the sheet edge and is `#REF!`
+        // below, instead of overflowing.
+        let nsr = (sr as i64).saturating_add(dr);
+        let nsc = (sc as i64).saturating_add(dc);
         let height = if args.len() >= 4 && !args[3].is_omitted() {
-            match args[3].value() {
-                Ok(cv) => match cv.into_literal() {
-                    LiteralValue::Number(n) => n as i64,
-                    LiteralValue::Int(i) => i,
-                    _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-                },
+            match numeric_argument(&args[3]) {
+                Ok(value) => value,
                 Err(e) => return Some(Err(e)),
             }
         } else {
             (er as i64) - (sr as i64) + 1
         };
         let width = if args.len() >= 5 && !args[4].is_omitted() {
-            match args[4].value() {
-                Ok(cv) => match cv.into_literal() {
-                    LiteralValue::Number(n) => n as i64,
-                    LiteralValue::Int(i) => i,
-                    _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-                },
+            match numeric_argument(&args[4]) {
+                Ok(value) => value,
                 Err(e) => return Some(Err(e)),
             }
         } else {
             (ec as i64) - (sc as i64) + 1
         };
 
-        if nsr <= 0 || nsc <= 0 || height <= 0 || width <= 0 {
-            return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
-        }
-        let ner = nsr + height - 1;
-        let nec = nsc + width - 1;
+        let Some((nsr, ner)) = offset_axis(nsr, height, SHEET_MAX_ROWS) else {
+            return Some(Err(ExcelError::new_ref()));
+        };
+        let Some((nsc, nec)) = offset_axis(nsc, width, SHEET_MAX_COLS) else {
+            return Some(Err(ExcelError::new_ref()));
+        };
 
-        if height == 1 && width == 1 {
+        if nsr == ner && nsc == nec {
             Some(Ok(ReferenceType::cell(sheet, nsr as u32, nsc as u32)))
         } else {
             Some(Ok(ReferenceType::range(
@@ -755,25 +907,30 @@ impl Function for OffsetFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if let Some(Ok(r)) = self.eval_reference(args, ctx) {
-            let current_sheet = ctx.current_sheet();
-            match ctx.resolve_range_view(&r, current_sheet) {
-                Ok(rv) => {
-                    let (rows, cols) = rv.dims();
-                    if rows == 1 && cols == 1 {
-                        Ok(crate::traits::CalcValue::Scalar(
-                            rv.as_1x1().unwrap_or(LiteralValue::Empty),
-                        ))
-                    } else {
-                        Ok(crate::traits::CalcValue::Range(rv))
-                    }
-                }
-                Err(e) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+        let r = match self.eval_reference(args, ctx) {
+            Some(Ok(r)) => r,
+            // Report the error the reference path found (an undefined name is
+            // `#NAME?`, a name bound to a value `#VALUE!`), as the reference
+            // callers of `eval_reference` already see it.
+            Some(Err(e)) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+            None => {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new(ExcelErrorKind::Ref),
+                )));
             }
-        } else {
-            Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Ref),
-            )))
+        };
+        match ctx.resolve_range_view(&r, ctx.current_sheet()) {
+            Ok(rv) => {
+                let (rows, cols) = rv.dims();
+                if rows == 1 && cols == 1 {
+                    Ok(crate::traits::CalcValue::Scalar(
+                        rv.as_1x1().unwrap_or(LiteralValue::Empty),
+                    ))
+                } else {
+                    Ok(crate::traits::CalcValue::Range(rv))
+                }
+            }
+            Err(e) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         }
     }
 }
@@ -806,14 +963,89 @@ fn arg_indirect() -> Vec<ArgSchema> {
 #[derive(Debug)]
 pub struct IndirectFn;
 
+/// Consume an R1C1 axis and resolve its 1-based coordinate. A bare axis
+/// marker is relative to the calling cell, just like a bracketed zero.
+fn r1c1_axis(input: &mut &str, marker: char, origin: Option<u32>, limit: i64) -> Option<u32> {
+    *input = input.strip_prefix(marker)?;
+    let coordinate = if let Some(relative) = input.strip_prefix('[') {
+        let (offset, rest) = relative.split_once(']')?;
+        *input = rest;
+        (i64::from(origin?) + 1).checked_add(offset.parse::<i64>().ok()?)?
+    } else {
+        let digits = input.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            i64::from(origin?) + 1
+        } else {
+            let (absolute, rest) = input.split_at(digits);
+            *input = rest;
+            absolute.parse().ok()?
+        }
+    };
+    (1..=limit)
+        .contains(&coordinate)
+        .then_some(coordinate as u32)
+}
+
+fn r1c1_reference(
+    text: &str,
+    sheet: Option<String>,
+    origin: Option<crate::CellRef>,
+) -> Option<ReferenceType> {
+    // Missing row or column coordinates represent the entire other axis.
+    let endpoint = |mut input: &str| {
+        let row = if input.starts_with('R') {
+            Some(r1c1_axis(
+                &mut input,
+                'R',
+                origin.map(|c| c.coord.row()),
+                SHEET_MAX_ROWS,
+            )?)
+        } else {
+            None
+        };
+        let col = if input.starts_with('C') {
+            Some(r1c1_axis(
+                &mut input,
+                'C',
+                origin.map(|c| c.coord.col()),
+                SHEET_MAX_COLS,
+            )?)
+        } else {
+            None
+        };
+        (input.is_empty() && (row.is_some() || col.is_some())).then_some((row, col))
+    };
+    let upper = text.to_ascii_uppercase();
+    let (first, last) = match upper.split_once(':') {
+        Some((first, last)) => (endpoint(first)?, Some(endpoint(last)?)),
+        None => (endpoint(&upper)?, None),
+    };
+    if let ((Some(row), Some(col)), None) = (first, last) {
+        return Some(ReferenceType::cell(sheet, row, col));
+    }
+
+    let (start_row, start_col) = first;
+    let (end_row, end_col) = last.unwrap_or(first);
+    if start_row.is_some() != end_row.is_some() || start_col.is_some() != end_col.is_some() {
+        return None;
+    }
+    Some(ReferenceType::range(
+        sheet,
+        start_row.min(end_row),
+        start_col.min(end_col),
+        start_row.max(end_row),
+        start_col.max(end_col),
+    ))
+}
+
 /// Converts text into a reference and returns the referenced value or range.
 ///
 /// `INDIRECT` lets formulas build references dynamically from strings such as `"A1"` or
 /// `"Sheet2!B3:C5"`.
 ///
 /// # Remarks
-/// - `a1_style` defaults to `TRUE` (A1 style parsing).
-/// - `a1_style=FALSE` (R1C1 parsing) is currently not implemented and returns `#N/IMPL!`.
+/// - `a1_style` defaults to `TRUE` for A1 notation. Use `FALSE` for R1C1 notation.
+/// - Relative R1C1 coordinates use the calling cell's row and column.
 /// - Invalid or unresolved references return `#REF!`.
 /// - The function is volatile because target references can change without direct dependency links.
 ///
@@ -843,7 +1075,7 @@ pub struct IndirectFn;
 ///   - OFFSET
 /// faq:
 ///   - q: "What happens if a1_style is FALSE?"
-///     a: "R1C1 parsing is not implemented here yet, so INDIRECT(...,FALSE) returns #N/IMPL!."
+///     a: "INDIRECT parses R1C1 cell, range, row, and column references. Defined names and table references resolve with either flag."
 ///   - q: "How are bad reference strings reported?"
 ///     a: "If the text cannot be parsed or resolved to a valid reference, INDIRECT returns #REF!."
 /// ```
@@ -868,54 +1100,72 @@ impl Function for IndirectFn {
         1
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_indirect);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_indirect);
         &SCHEMA
+    }
+
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        // Resolve ref_text before the style argument so its error wins.
+        self.eval(args, ctx)
+            .map(|value| self.apply_format_propagation(value))
     }
 
     fn eval_reference<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Option<Result<ReferenceType, ExcelError>> {
-        if args.is_empty() {
-            return Some(Err(ExcelError::new(ExcelErrorKind::Value)));
+        if !(1..=2).contains(&args.len()) {
+            return Some(Err(ExcelError::new_value()));
         }
 
-        let ref_text = match args[0].value() {
-            Ok(cv) => match cv.into_literal() {
-                LiteralValue::Text(s) => s.to_string(),
-                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-            },
-            Err(e) => return Some(Err(e)),
+        let ref_text = match args[0].value().map(|value| value.into_literal()) {
+            Ok(LiteralValue::Text(text)) => text,
+            Ok(LiteralValue::Error(error)) | Err(error) => return Some(Err(error)),
+            Ok(_) => return Some(Err(ExcelError::new_value())),
         };
 
-        let a1_style = if args.len() >= 2 {
-            match args[1].value() {
-                Ok(cv) => match cv.into_literal() {
-                    LiteralValue::Boolean(b) => b,
-                    LiteralValue::Int(i) => i != 0,
-                    LiteralValue::Number(n) => n != 0.0,
-                    _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-                },
-                Err(e) => return Some(Err(e)),
+        let a1_style = if let Some(style) = args.get(1) {
+            match style.value().map(|value| value.into_literal()) {
+                Ok(LiteralValue::Boolean(value)) => value,
+                Ok(LiteralValue::Int(value)) => value != 0,
+                Ok(LiteralValue::Number(value)) => value != 0.0,
+                Ok(LiteralValue::Error(error)) | Err(error) => return Some(Err(error)),
+                Ok(_) => return Some(Err(ExcelError::new_value())),
             }
         } else {
             true
         };
 
         if !a1_style {
-            // The A1/R1C1 flag does not apply to defined names or tables (they are
-            // neither A1 nor R1C1 syntax). Excel resolves `INDIRECT(name, FALSE)`
-            // exactly like `INDIRECT(name)`, so handle those before refusing R1C1.
-            // Real R1C1 cell/range text remains unsupported.
-            return match formualizer_parse::parser::ReferenceType::from_string(&ref_text) {
-                Ok(ReferenceType::NamedRange(name)) => Some(Ok(ReferenceType::NamedRange(name))),
-                Ok(ReferenceType::Table(tref)) => Some(Ok(ReferenceType::Table(tref))),
-                _ => Some(Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
-                    "INDIRECT with R1C1 style (second argument FALSE) is not yet supported",
-                ))),
+            let (sheet, coordinates) = if let Some((qualifier, coordinates)) =
+                ref_text.rsplit_once('!')
+            {
+                // Delegate sheet names (including quoting and escape rules) to the A1 parser.
+                match ReferenceType::from_string(&format!("{qualifier}!A1")) {
+                    Ok(ReferenceType::Cell {
+                        sheet: Some(sheet), ..
+                    }) if ctx.sheet_index_by_name(&sheet).is_some() => (Some(sheet), coordinates),
+                    _ => return Some(Err(ExcelError::new_ref())),
+                }
+            } else {
+                (None, ref_text.as_str())
             };
+            let origin = ctx.current_cell().or_else(|| args[0].formula_cell());
+            return Some(match r1c1_reference(coordinates, sheet, origin) {
+                Some(reference) => Ok(reference),
+                None => match ReferenceType::from_string(&ref_text) {
+                    Ok(reference @ (ReferenceType::NamedRange(_) | ReferenceType::Table(_))) => {
+                        Ok(reference)
+                    }
+                    _ => Err(ExcelError::new_ref()),
+                },
+            });
         }
 
         let parsed = formualizer_parse::parser::ReferenceType::parse_sheet_ref(&ref_text);
@@ -1000,6 +1250,226 @@ impl Function for IndirectFn {
     }
 }
 
+fn arg_anchor_reference() -> Vec<ArgSchema> {
+    vec![ArgSchema {
+        kinds: smallvec::smallvec![ArgKind::Range],
+        required: true,
+        by_ref: true,
+        shape: ShapeKind::Range,
+        coercion: CoercionPolicy::None,
+        max: None,
+        repeating: None,
+        default: None,
+    }]
+}
+
+#[derive(Debug)]
+pub struct AnchorArrayFn;
+
+/// Returns the current spill range of a dynamic-array anchor cell.
+///
+/// `ANCHORARRAY(A1)` is the stored form of the spill-range operator `A1#`
+/// (files written by Excel store `_xlfn.ANCHORARRAY(A1)`). Both evaluate to
+/// the rectangle that the formula in the anchor cell currently spills into,
+/// as a reference, so range consumers such as `SUM`, `ROWS` and `INDEX` read
+/// it like any other range.
+///
+/// # Remarks
+/// - The argument must be written as a single-cell reference (optionally on
+///   another sheet) or a defined name that refers to one cell.
+/// - Formualizer policy: `#REF!` when the argument is anything else, and when
+///   the anchor has no current spill (a value, an empty cell, a scalar
+///   result, or a blocked or oversized spill). A formula whose result is a
+///   single value, including a 1x1 array such as `SEQUENCE(1)`, is stored as a
+///   scalar and has no spill range.
+///
+/// ```yaml,docs
+/// related:
+///   - INDEX
+///   - OFFSET
+///   - SEQUENCE
+/// faq:
+///   - q: "How does ANCHORARRAY relate to the # operator?"
+///     a: "They are the same reference: A1# is written as _xlfn.ANCHORARRAY(A1) in stored files, and both resolve to the anchor's current spill range."
+///   - q: "When does ANCHORARRAY return #REF!?"
+///     a: "When its argument is not a single-cell reference or single-cell name, or when the anchor cell has no current spill."
+/// ```
+/// [formualizer-docgen:schema:start]
+/// Name: ANCHORARRAY
+/// Type: AnchorArrayFn
+/// Min args: 1
+/// Max args: 1
+/// Variadic: false
+/// Signature: ANCHORARRAY(arg1: range@range)
+/// Arg schema: arg1{kinds=range,required=true,shape=range,by_ref=true,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE, RETURNS_REFERENCE
+/// [formualizer-docgen:schema:end]
+impl Function for AnchorArrayFn {
+    fn caps(&self) -> FnCaps {
+        // Not DYNAMIC_DEPENDENCY: the argument's static edge to the anchor
+        // is the whole dependency (any change of the spill recomputes the
+        // anchor first).
+        FnCaps::PURE | FnCaps::RETURNS_REFERENCE
+    }
+    fn name(&self) -> &'static str {
+        "ANCHORARRAY"
+    }
+    fn min_args(&self) -> usize {
+        1
+    }
+    fn arg_schema(&self) -> &'static [ArgSchema] {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_anchor_reference);
+        &SCHEMA
+    }
+
+    fn eval_reference<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<ReferenceType, ExcelError>> {
+        if args.len() != 1 {
+            return Some(Err(ExcelError::new(ExcelErrorKind::Value)
+                .with_message("ANCHORARRAY takes exactly one argument")));
+        }
+        Some(args[0].spill_reference())
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let reference = match self.eval_reference(args, ctx) {
+            Some(Ok(reference)) => reference,
+            Some(Err(e)) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+            None => {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new(ExcelErrorKind::Ref),
+                )));
+            }
+        };
+        match ctx.resolve_range_view(&reference, ctx.current_sheet()) {
+            Ok(view) => {
+                let (rows, cols) = view.dims();
+                if rows == 1 && cols == 1 {
+                    Ok(crate::traits::CalcValue::Scalar(
+                        view.as_1x1().unwrap_or(LiteralValue::Empty),
+                    ))
+                } else {
+                    Ok(crate::traits::CalcValue::Range(view))
+                }
+            }
+            Err(e) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SingleFn;
+
+/// Returns a single value from its argument by implicit intersection.
+///
+/// `SINGLE(x)` is the stored form of the implicit-intersection operator `@x`
+/// (files written by Excel store `_xlfn.SINGLE(x)`). Both evaluate the same
+/// way: a reference, written or returned by a function such as `INDEX` or
+/// `OFFSET`, selects the cell on the formula's row (for a column) or column
+/// (for a row), and a computed array gives its top-left value.
+///
+/// # Remarks
+/// - A multi-row, multi-column reference selects the cell at the formula's
+///   row and column.
+/// - `#VALUE!` when the formula cell is outside the reference's rows or
+///   columns.
+/// - The result never spills: an array constant or an array-returning
+///   function such as `SEQUENCE` gives only its top-left value.
+///
+/// # Formula example
+/// ```excel
+/// # returns: 1
+/// =SINGLE({1,2;3,4})
+/// ```
+///
+/// ```yaml,docs
+/// related:
+///   - ANCHORARRAY
+///   - INDEX
+/// faq:
+///   - q: "How does SINGLE relate to @?"
+///     a: "They are the same operation: @A1:A10 is written as _xlfn.SINGLE(A1:A10) in stored files, and both return one value by implicit intersection."
+/// ```
+///
+/// [formualizer-docgen:schema:start]
+/// Name: SINGLE
+/// Type: SingleFn
+/// Min args: 1
+/// Max args: 1
+/// Variadic: false
+/// Signature: SINGLE(arg1: any@range)
+/// Arg schema: arg1{kinds=any,required=true,shape=range,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE
+/// [formualizer-docgen:schema:end]
+impl Function for SingleFn {
+    fn caps(&self) -> FnCaps {
+        FnCaps::PURE
+    }
+    fn name(&self) -> &'static str {
+        "SINGLE"
+    }
+    fn min_args(&self) -> usize {
+        1
+    }
+    fn semantic_contract(&self, _arity: usize) -> Option<FunctionSemanticContract> {
+        // The result depends on the formula cell, as for `@`.
+        let mut contract = FunctionSemanticContract::trusted_builtin_default(None);
+        contract.context = FunctionContextDependence::PlacementDependent;
+        Some(contract)
+    }
+    fn arg_schema(&self) -> &'static [ArgSchema] {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
+            vec![ArgSchema {
+                kinds: smallvec::smallvec![ArgKind::Any],
+                required: true,
+                by_ref: false,
+                shape: ShapeKind::Range,
+                coercion: CoercionPolicy::None,
+                max: None,
+                repeating: None,
+                default: None,
+            }]
+        });
+        &SCHEMA
+    }
+
+    // Skip eager argument validation: it would resolve a reference-returning
+    // operand through `eval_reference` before `eval` evaluates it again as a
+    // value.
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        self.eval(args, ctx)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if args.len() != 1 {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new(ExcelErrorKind::Value)
+                    .with_message("SINGLE takes exactly one argument"),
+            )));
+        }
+        Ok(crate::traits::CalcValue::Scalar(
+            args[0].implicit_intersection()?,
+        ))
+    }
+}
+
 #[derive(Debug)]
 pub struct HyperlinkFn;
 
@@ -1008,9 +1478,9 @@ pub struct HyperlinkFn;
 /// The returned value is `friendly_name` when the second argument is present,
 /// otherwise `link_location`.
 ///
-/// Known divergence: the friendly name is always returned as text, whereas
-/// Excel passes numbers and booleans through with their original type, so
-/// `=ISNUMBER(HYPERLINK("x",1))` is FALSE here and TRUE in Excel.
+/// # Differences from Excel
+/// Formualizer returns the friendly name as text. Excel passes numbers and booleans through
+/// with their original type, so `=ISNUMBER(HYPERLINK("x",1))` is FALSE in Formualizer and TRUE in Excel.
 ///
 /// ```yaml,sandbox
 /// title: "Hyperlink with a friendly name"
@@ -1113,10 +1583,13 @@ fn hyperlink_text<'a, 'b>(
 }
 
 pub fn register_builtins() {
+    crate::function_registry::register_builtin(std::sync::Arc::new(AreasFn));
     crate::function_registry::register_builtin(std::sync::Arc::new(IndexFn));
     crate::function_registry::register_builtin(std::sync::Arc::new(OffsetFn));
     crate::function_registry::register_builtin(std::sync::Arc::new(IndirectFn));
     crate::function_registry::register_builtin(std::sync::Arc::new(HyperlinkFn));
+    crate::function_registry::register_builtin(std::sync::Arc::new(AnchorArrayFn));
+    crate::function_registry::register_builtin(std::sync::Arc::new(SingleFn));
 }
 
 #[cfg(test)]
@@ -1512,5 +1985,123 @@ mod tests {
             .unwrap()
             .into_literal();
         assert_eq!(v, LiteralValue::Number(5.0));
+    }
+
+    fn assert_error_kind(value: LiteralValue, expected: ExcelErrorKind) {
+        match value {
+            LiteralValue::Error(error) => assert_eq!(error.kind, expected),
+            other => panic!("expected {expected:?}, got {other:?}"),
+        }
+    }
+
+    fn position_workbook() -> TestWorkbook {
+        TestWorkbook::new()
+            .with_cell_a1("Sheet1", "A1", LiteralValue::Int(7))
+            .with_cell_a1("Sheet1", "A2", LiteralValue::Int(8))
+            .with_cell_a1("Sheet1", "A3", LiteralValue::Int(9))
+            .with_cell_a1("Sheet1", "B1", LiteralValue::Empty)
+            .with_cell_a1("Sheet1", "C1", LiteralValue::Text("1".into()))
+            .with_cell_a1(
+                "Sheet1",
+                "D1",
+                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)),
+            )
+            .with_function(std::sync::Arc::new(IndexFn))
+            .with_function(std::sync::Arc::new(OffsetFn))
+            .with_function(std::sync::Arc::new(crate::builtins::math::aggregate::SumFn))
+    }
+
+    #[test]
+    fn offset_blank_boolean_and_numeric_text_arguments_coerce() {
+        let wb = position_workbook();
+        for (formula, expected) in [
+            ("=OFFSET(A1,0,B1)", 7.0),
+            ("=OFFSET(A1,B1,0)", 7.0),
+            ("=OFFSET(A1,TRUE,0)", 8.0),
+            ("=OFFSET(A1,\"1\",0)", 8.0),
+            ("=OFFSET(A1,C1,0)", 8.0),
+            ("=OFFSET(A1,\" 1 \",0)", 8.0),
+            ("=OFFSET(A1,\"50%\",0)", 7.0),
+            ("=SUM(OFFSET(A1,0,0,\"2\",1))", 15.0),
+            ("=OFFSET(A3,-1.5,0)", 8.0),
+        ] {
+            assert_eq!(
+                evaluate_formula(formula, &wb).unwrap(),
+                LiteralValue::Number(expected),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn offset_non_numeric_text_is_value_and_errors_pass_through() {
+        let wb = position_workbook();
+        for formula in [
+            "=OFFSET(A1,0,\"x\")",
+            "=OFFSET(A1,\"TRUE\",0)",
+            "=OFFSET(A1,\"inf\",0)",
+            "=OFFSET(A1,0,0,\"x\",1)",
+        ] {
+            assert_error_kind(
+                evaluate_formula(formula, &wb).unwrap(),
+                ExcelErrorKind::Value,
+            );
+        }
+        assert_error_kind(
+            evaluate_formula("=OFFSET(A1,0,D1)", &wb).unwrap(),
+            ExcelErrorKind::Div,
+        );
+    }
+
+    #[test]
+    fn offset_blank_size_and_results_past_the_sheet_edge_are_ref() {
+        let wb = position_workbook();
+        for formula in [
+            "=OFFSET(A1,0,0,B1,1)",
+            "=OFFSET(A1,0,0,1,B1)",
+            "=OFFSET(A1,-1,0)",
+            "=OFFSET(A1,2000000,0)",
+            "=OFFSET(A1,0,20000)",
+            "=OFFSET(A1,1E+300,0)",
+            "=OFFSET(A1,1048575,0,2,1)",
+        ] {
+            assert_error_kind(evaluate_formula(formula, &wb).unwrap(), ExcelErrorKind::Ref);
+        }
+    }
+
+    #[test]
+    fn index_blank_boolean_and_numeric_text_positions_coerce() {
+        let wb = position_workbook();
+        for (formula, expected) in [
+            ("=SUM(INDEX(A1:A3,B1))", 24.0),
+            ("=INDEX(A1:A3,\"2\")", 8.0),
+            ("=INDEX(A1:A3,TRUE)", 7.0),
+            ("=INDEX(A1:A3,C1)", 7.0),
+            ("=INDEX({7;8;9},\"2\")", 8.0),
+            ("=SUM(INDEX({7;8;9},B1))", 24.0),
+        ] {
+            assert_eq!(
+                evaluate_formula(formula, &wb).unwrap(),
+                LiteralValue::Number(expected),
+                "{formula}"
+            );
+        }
+        assert_error_kind(
+            evaluate_formula("=INDEX(A1:A3,\"x\")", &wb).unwrap(),
+            ExcelErrorKind::Value,
+        );
+    }
+
+    #[test]
+    fn index_huge_position_is_ref_without_wrapping() {
+        let wb = position_workbook();
+        // 2^32 + 1 would narrow to 1 as a u32.
+        for formula in [
+            "=INDEX(A1:A3,4294967297)",
+            "=INDEX(A1:A3,1E+300)",
+            "=INDEX({7;8;9},4294967297)",
+        ] {
+            assert_error_kind(evaluate_formula(formula, &wb).unwrap(), ExcelErrorKind::Ref);
+        }
     }
 }

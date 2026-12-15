@@ -1,6 +1,6 @@
 [package]
 name = "formualizer"
-version = "0.9.6"
+version = "0.17.2"
 edition = "2024"
 description = "Embeddable spreadsheet engine — parse, evaluate & mutate Excel workbooks from Rust"
 homepage.workspace = true
@@ -32,6 +32,10 @@ json = ["workbook", "formualizer-workbook/json"]
 csv = ["workbook", "formualizer-workbook/csv"]
 umya = ["workbook", "formualizer-workbook/umya"]
 umya3 = ["workbook", "formualizer-workbook/umya3"]
+# Opt-in Apache Arrow RecordBatch/Array ingest helpers (`ColumnData::try_from_arrow`,
+# `Workbook::set_record_batches`). Version-coupled to `arrow-array`/`arrow-schema` and
+# intentionally excluded from default features and the semver public-API snapshot.
+arrow = ["workbook", "formualizer-workbook/arrow"]
 tracing = ["eval", "workbook", "formualizer-eval/tracing", "formualizer-workbook/tracing"]
 tracing_chrome = ["tracing", "formualizer-eval/tracing_chrome"]
 
@@ -65,9 +69,21 @@ portable-wasm = ["eval", "workbook", "sheetport", "parse", "common"]
 wasm-js = ["portable-wasm", "system-clock", "js-runtime"]
 
 [dependencies]
-formualizer-common = { path = "../formualizer-common", version = "3.1.2", optional = true }
-formualizer-parse = { path = "../formualizer-parse", version = "3.1.2", optional = true }
-formualizer-eval = { path = "../formualizer-eval", version = "0.9.6", optional = true, default-features = false }
-formualizer-workbook = { path = "../formualizer-workbook", version = "0.9.6", optional = true, default-features = false }
-formualizer-sheetport = { path = "../formualizer-sheetport", version = "0.9.6", optional = true, default-features = false }
-sheetport-spec = { path = "../sheetport-spec", version = "0.3.1", optional = true }
+formualizer-common = { path = "../formualizer-common", version = "4.4.1", optional = true }
+formualizer-parse = { path = "../formualizer-parse", version = "4.4.1", optional = true }
+formualizer-eval = { path = "../formualizer-eval", version = "0.17.2", optional = true, default-features = false }
+formualizer-workbook = { path = "../formualizer-workbook", version = "0.17.2", optional = true, default-features = false }
+formualizer-sheetport = { path = "../formualizer-sheetport", version = "0.17.2", optional = true, default-features = false }
+sheetport-spec = { path = "../sheetport-spec", version = "0.3.4", optional = true }
+
+[[example]]
+name = "sheetport_quickstart"
+required-features = ["sheetport"]
+
+[[example]]
+name = "sheetport_preserving"
+required-features = ["sheetport", "xlsx-recalc"]
+
+[[test]]
+name = "examples"
+required-features = ["sheetport"]

@@ -18,6 +18,358 @@ fn canonical_cfg() -> EvalConfig {
     EvalConfig::default()
 }
 
+fn define_workbook_range(
+    engine: &mut Engine<TestWorkbook>,
+    name: &str,
+    (sr, sc, er, ec): (u32, u32, u32, u32),
+) {
+    let sid = engine.sheet_id("Sheet1").unwrap();
+    let range = RangeRef::new(
+        CellRef::new(sid, Coord::from_excel(sr, sc, true, true)),
+        CellRef::new(sid, Coord::from_excel(er, ec, true, true)),
+    );
+    engine
+        .define_name(name, NamedDefinition::Range(range), NameScope::Workbook)
+        .unwrap();
+}
+
+#[test]
+fn index_and_offset_resolve_a_named_range_reference() {
+    // Vals = Sheet1!$A$1:$A$5 holding 10..50.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    for row in 1..=5u32 {
+        engine
+            .set_cell_value("Sheet1", row, 1, lit_num(10.0 * row as f64))
+            .unwrap();
+    }
+    define_workbook_range(&mut engine, "Vals", (1, 1, 5, 1));
+    for (row, formula) in [
+        (1, "=INDEX(Vals,3)"),
+        (2, "=SUM(INDEX(Vals,0,1))"),
+        (3, "=SUM(OFFSET(IF(TRUE,Vals,B1:B5),0,0))"),
+        (4, "=OFFSET(Vals,4,0,1,1)"),
+        (5, "=SUM(OFFSET(Vals,1,0,2,1))"),
+        (6, "=INDEX(A1:A5,3)"),
+    ] {
+        engine
+            .set_cell_formula("Sheet1", row, 4, parse(formula).unwrap())
+            .unwrap();
+    }
+
+    engine.evaluate_all().unwrap();
+    for (row, expected) in [
+        (1, 30.0),
+        (2, 150.0),
+        (3, 150.0),
+        (4, 50.0),
+        (5, 50.0),
+        (6, 30.0),
+    ] {
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 4),
+            Some(lit_num(expected)),
+            "named-range formula in row {row}"
+        );
+    }
+}
+
+#[test]
+fn named_ranges_compose_in_reference_taking_arguments() {
+    // Grid = A1:B3, Keys = D1:D3, Headers = F1:G1.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    for (row, col, value) in [
+        (1, 1, 1.0),
+        (1, 2, 2.0),
+        (2, 1, 3.0),
+        (2, 2, 4.0),
+        (3, 1, 5.0),
+        (3, 2, 6.0),
+        (1, 4, 100.0),
+        (2, 4, 200.0),
+        (3, 4, 300.0),
+        (1, 6, 7.0),
+        (1, 7, 8.0),
+    ] {
+        engine
+            .set_cell_value("Sheet1", row, col, lit_num(value))
+            .unwrap();
+    }
+    define_workbook_range(&mut engine, "Grid", (1, 1, 3, 2));
+    define_workbook_range(&mut engine, "Keys", (1, 4, 3, 4));
+    define_workbook_range(&mut engine, "Headers", (1, 6, 1, 7));
+    for (row, formula) in [
+        (1, "=INDEX(Grid,2,2)"),
+        (2, "=OFFSET(Grid,1,1,1,1)"),
+        (3, "=VLOOKUP(3,Grid,2,FALSE)"),
+        (4, "=SUM(Grid)"),
+        (5, "=MATCH(250,Keys,1)"),
+        (6, "=MATCH(250,D1:D3,1)"),
+        (7, "=INDEX(Grid,MATCH(250,Keys,1),MATCH(8,Headers,0))"),
+    ] {
+        engine
+            .set_cell_formula("Sheet1", row, 10, parse(formula).unwrap())
+            .unwrap();
+    }
+
+    engine.evaluate_all().unwrap();
+    for (row, expected) in [
+        (1, 4.0),
+        (2, 4.0),
+        (3, 4.0),
+        (4, 21.0),
+        (5, 2.0),
+        (6, 2.0),
+        (7, 4.0),
+    ] {
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 10),
+            Some(lit_num(expected)),
+            "named-range formula in row {row}"
+        );
+    }
+}
+
+fn range_on(
+    engine: &mut Engine<TestWorkbook>,
+    sheet: &str,
+    (sr, sc, er, ec): (u32, u32, u32, u32),
+) -> RangeRef {
+    let sid = engine.sheet_id(sheet).unwrap();
+    RangeRef::new(
+        CellRef::new(sid, Coord::from_excel(sr, sc, true, true)),
+        CellRef::new(sid, Coord::from_excel(er, ec, true, true)),
+    )
+}
+
+fn set_formulas(engine: &mut Engine<TestWorkbook>, sheet: &str, col: u32, formulas: &[&str]) {
+    for (i, formula) in formulas.iter().enumerate() {
+        engine
+            .set_cell_formula(sheet, i as u32 + 1, col, parse(formula).unwrap())
+            .unwrap();
+    }
+}
+
+fn assert_column(engine: &Engine<TestWorkbook>, sheet: &str, col: u32, expected: &[LiteralValue]) {
+    for (i, expected) in expected.iter().enumerate() {
+        let row = i as u32 + 1;
+        let actual = engine.get_cell_value(sheet, row, col);
+        match expected {
+            LiteralValue::Error(error) => assert!(
+                matches!(&actual, Some(LiteralValue::Error(e)) if e.kind == error.kind),
+                "{sheet} row {row}: expected {:?}, got {actual:?}",
+                error.kind
+            ),
+            _ => assert_eq!(actual.as_ref(), Some(expected), "{sheet} row {row}"),
+        }
+    }
+}
+
+fn err(kind: ExcelErrorKind) -> LiteralValue {
+    LiteralValue::Error(formualizer_common::ExcelError::new(kind))
+}
+
+#[test]
+fn index_and_offset_resolve_cross_sheet_and_single_cell_names() {
+    // XS = Sheet2!$A$1:$A$3 holding 1..3; One = Sheet1!$C$1 holding 7, C2 = 8.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Sheet2").unwrap();
+    for row in 1..=3u32 {
+        engine
+            .set_cell_value("Sheet2", row, 1, lit_num(row as f64))
+            .unwrap();
+    }
+    engine.set_cell_value("Sheet1", 1, 3, lit_num(7.0)).unwrap();
+    engine.set_cell_value("Sheet1", 2, 3, lit_num(8.0)).unwrap();
+    let xs = range_on(&mut engine, "Sheet2", (1, 1, 3, 1));
+    engine
+        .define_name("XS", NamedDefinition::Range(xs), NameScope::Workbook)
+        .unwrap();
+    let sid = engine.sheet_id("Sheet1").unwrap();
+    engine
+        .define_name(
+            "One",
+            NamedDefinition::Cell(CellRef::new(sid, Coord::from_excel(1, 3, true, true))),
+            NameScope::Workbook,
+        )
+        .unwrap();
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        10,
+        &[
+            "=INDEX(XS,2)",
+            "=SUM(OFFSET(XS,1,0,2,1))",
+            "=OFFSET(XS,2,0,1,1)",
+            "=INDEX(One,1)",
+            "=INDEX(One,1,1)",
+            "=OFFSET(One,1,0)",
+        ],
+    );
+
+    engine.evaluate_all().unwrap();
+    // Excel for the web: 2, 5, 3, 7, 7, 8.
+    assert_column(
+        &engine,
+        "Sheet1",
+        10,
+        &[
+            lit_num(2.0),
+            lit_num(5.0),
+            lit_num(3.0),
+            lit_num(7.0),
+            lit_num(7.0),
+            lit_num(8.0),
+        ],
+    );
+
+    // An edit inside the named region recalculates the INDEX/OFFSET readers.
+    engine
+        .set_cell_value("Sheet2", 2, 1, lit_num(20.0))
+        .unwrap();
+    engine
+        .set_cell_value("Sheet2", 3, 1, lit_num(30.0))
+        .unwrap();
+    engine
+        .set_cell_value("Sheet1", 2, 3, lit_num(80.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_column(
+        &engine,
+        "Sheet1",
+        10,
+        &[
+            lit_num(20.0),
+            lit_num(50.0),
+            lit_num(30.0),
+            lit_num(7.0),
+            lit_num(7.0),
+            lit_num(80.0),
+        ],
+    );
+}
+
+#[test]
+fn index_and_offset_on_names_that_do_not_name_a_sheet_region() {
+    // K = 5, F = Sheet1!$A$1*10 with A1 = 1, and Nope undefined.
+    // INDEX indexes the name's value; OFFSET has no cells to offset from.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.set_cell_value("Sheet1", 1, 1, lit_num(1.0)).unwrap();
+    engine
+        .define_name(
+            "K",
+            NamedDefinition::Literal(lit_num(5.0)),
+            NameScope::Workbook,
+        )
+        .unwrap();
+    engine
+        .define_name(
+            "F",
+            NamedDefinition::Formula {
+                ast: parse("=Sheet1!$A$1*10").unwrap(),
+                dependencies: Vec::new(),
+                range_deps: Vec::new(),
+            },
+            NameScope::Workbook,
+        )
+        .unwrap();
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        10,
+        &[
+            "=INDEX(K,1)",
+            "=OFFSET(K,0,0)",
+            "=INDEX(F,1)",
+            "=OFFSET(F,0,0)",
+            "=INDEX(Nope,1)",
+            "=OFFSET(Nope,0,0)",
+        ],
+    );
+
+    engine.evaluate_all().unwrap();
+    // Excel for the web: 5, #VALUE!, 10, #VALUE!, #NAME?, #NAME?.
+    assert_column(
+        &engine,
+        "Sheet1",
+        10,
+        &[
+            lit_num(5.0),
+            err(ExcelErrorKind::Value),
+            lit_num(10.0),
+            err(ExcelErrorKind::Value),
+            err(ExcelErrorKind::Name),
+            err(ExcelErrorKind::Name),
+        ],
+    );
+}
+
+#[test]
+fn index_of_a_named_range_spills_and_sheet_scope_shadows_workbook_scope() {
+    // Grid = Sheet1!$G$1:$H$3 holding 1..6 row by row. S is Sheet2!$A$1:$A$3
+    // (1..3) at workbook scope and Sheet1!$E$1:$E$3 (100..300) on Sheet1.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Sheet2").unwrap();
+    for (row, col, value) in [
+        (1, 7, 1.0),
+        (1, 8, 2.0),
+        (2, 7, 3.0),
+        (2, 8, 4.0),
+        (3, 7, 5.0),
+        (3, 8, 6.0),
+        (1, 5, 100.0),
+        (2, 5, 200.0),
+        (3, 5, 300.0),
+    ] {
+        engine
+            .set_cell_value("Sheet1", row, col, lit_num(value))
+            .unwrap();
+    }
+    for row in 1..=3u32 {
+        engine
+            .set_cell_value("Sheet2", row, 1, lit_num(row as f64))
+            .unwrap();
+    }
+    let grid = range_on(&mut engine, "Sheet1", (1, 7, 3, 8));
+    engine
+        .define_name("Grid", NamedDefinition::Range(grid), NameScope::Workbook)
+        .unwrap();
+    let workbook_s = range_on(&mut engine, "Sheet2", (1, 1, 3, 1));
+    engine
+        .define_name("S", NamedDefinition::Range(workbook_s), NameScope::Workbook)
+        .unwrap();
+    let sheet1 = engine.sheet_id("Sheet1").unwrap();
+    let sheet_s = range_on(&mut engine, "Sheet1", (1, 5, 3, 5));
+    engine
+        .define_name(
+            "S",
+            NamedDefinition::Range(sheet_s),
+            NameScope::Sheet(sheet1),
+        )
+        .unwrap();
+    engine
+        .set_cell_formula("Sheet1", 1, 12, parse("=INDEX(Grid,0,2)").unwrap())
+        .unwrap();
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        10,
+        &["=INDEX(S,2)", "=ROWS(INDEX(Grid,0,2))"],
+    );
+    set_formulas(&mut engine, "Sheet2", 10, &["=INDEX(S,2)"]);
+
+    engine.evaluate_all().unwrap();
+    // Excel for the web: the spill is 2, 4, 6; INDEX(S,2) is 200 on the sheet
+    // that scopes S and 2 elsewhere; ROWS(INDEX(Grid,0,2)) is 3.
+    assert_column(
+        &engine,
+        "Sheet1",
+        12,
+        &[lit_num(2.0), lit_num(4.0), lit_num(6.0)],
+    );
+    assert_column(&engine, "Sheet1", 10, &[lit_num(200.0), lit_num(3.0)]);
+    assert_column(&engine, "Sheet2", 10, &[lit_num(2.0)]);
+}
+
 #[test]
 fn workbook_named_literal_invalidation_updates_dependents() {
     let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
@@ -208,6 +560,718 @@ fn named_formula_reacts_to_cell_precedent_edits() {
         engine.get_cell_value("Sheet1", 1, 2),
         Some(LiteralValue::Number(15.0))
     );
+}
+
+fn named_formula_definition(expression: &str) -> NamedDefinition {
+    NamedDefinition::Formula {
+        ast: parse(expression).unwrap(),
+        dependencies: Vec::new(),
+        range_deps: Vec::new(),
+    }
+}
+
+#[test]
+fn dynamic_formula_name_tracks_runtime_target_edits() {
+    let mut e = Engine::new(TestWorkbook::new(), canonical_cfg());
+    e.set_cell_value("Sheet1", 1, 1, lit_num(1.0)).unwrap();
+    e.set_cell_value("Sheet1", 2, 1, lit_num(3.0)).unwrap();
+    e.set_cell_value("Sheet1", 1, 3, LiteralValue::Text("A1".into()))
+        .unwrap();
+    e.define_name(
+        "DynamicName",
+        named_formula_definition("=INDIRECT(C1)"),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    e.set_cell_formula("Sheet1", 1, 2, parse("=DynamicName").unwrap())
+        .unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(1.0)));
+    e.set_cell_value("Sheet1", 1, 1, lit_num(7.0)).unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(7.0)));
+    e.set_cell_value("Sheet1", 1, 3, LiteralValue::Text("A2".into()))
+        .unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(3.0)));
+    e.set_cell_value("Sheet1", 2, 1, lit_num(9.0)).unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(9.0)));
+}
+
+fn dynamic_name_rebinding_drops_obsolete_reads(literal: bool, targeted: bool) {
+    use crate::engine::EvaluationTarget;
+
+    let mut e = Engine::new(TestWorkbook::new(), canonical_cfg());
+    for (row, value) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
+        e.set_cell_value("Sheet1", row, 1, lit_num(value)).unwrap();
+    }
+    for (name, target, col) in [("DynamicName", "A1", 2), ("OtherName", "A3", 4)] {
+        e.define_name(
+            name,
+            named_formula_definition(&format!("=INDIRECT(\"{target}\")")),
+            NameScope::Workbook,
+        )
+        .unwrap();
+        e.set_cell_formula("Sheet1", 1, col, parse(format!("={name}")).unwrap())
+            .unwrap();
+    }
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(10.0)));
+    let name_vertex = e
+        .graph
+        .resolve_name_entry_in_scope("DynamicName", NameScope::Workbook)
+        .unwrap()
+        .vertex;
+    let other_vertex = e
+        .graph
+        .resolve_name_entry_in_scope("OtherName", NameScope::Workbook)
+        .unwrap()
+        .vertex;
+    assert!(e.graph.authority_host().observed(name_vertex).is_some());
+    let other_reads = e
+        .graph
+        .authority_host()
+        .observed(other_vertex)
+        .unwrap()
+        .to_vec();
+    let revision = e.graph.authority_host().rev_dyn();
+    e.update_name(
+        "DynamicName",
+        if literal {
+            NamedDefinition::Literal(lit_num(20.0))
+        } else {
+            named_formula_definition("=INDIRECT(\"A2\")")
+        },
+        NameScope::Workbook,
+    )
+    .unwrap();
+    let retired_before_plan = e.graph.authority_host().observed(name_vertex).is_none();
+    let revision_after_update = e.graph.authority_host().rev_dyn();
+    assert_eq!(
+        e.graph.authority_host().observed(other_vertex),
+        Some(other_reads.as_slice())
+    );
+    e.set_cell_formula("Sheet1", 1, 1, parse("=DynamicName").unwrap())
+        .unwrap();
+    for request in 0..3 {
+        let result = if targeted {
+            e.evaluate_targets(&[EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 1,
+                col: 2,
+            }])
+        } else {
+            e.evaluate_all()
+        };
+        result.unwrap();
+        assert_eq!(
+            e.get_cell_value("Sheet1", 1, 2),
+            Some(lit_num(20.0)),
+            "literal={literal}, targeted={targeted}, request={request}"
+        );
+        // A targeted B1 request need not evaluate the independent A1 reader.
+        e.evaluate_all().unwrap();
+        for col in [1, 2] {
+            assert_eq!(
+                e.get_cell_value("Sheet1", 1, col),
+                Some(lit_num(20.0)),
+                "literal={literal}, targeted={targeted}, request={request}, col={col}"
+            );
+        }
+    }
+    assert!(
+        retired_before_plan,
+        "changed definition kept obsolete observations"
+    );
+    assert!(
+        revision_after_update > revision,
+        "dynamic schedule revision did not change"
+    );
+    assert_eq!(
+        e.graph.authority_host().observed(other_vertex),
+        Some(other_reads.as_slice())
+    );
+}
+
+#[test]
+fn dynamic_name_rebinding_dynamic_full() {
+    dynamic_name_rebinding_drops_obsolete_reads(false, false);
+}
+
+#[test]
+fn dynamic_name_rebinding_dynamic_targeted() {
+    dynamic_name_rebinding_drops_obsolete_reads(false, true);
+}
+
+#[test]
+fn dynamic_name_rebinding_literal_full() {
+    dynamic_name_rebinding_drops_obsolete_reads(true, false);
+}
+
+#[test]
+fn dynamic_name_rebinding_literal_targeted() {
+    dynamic_name_rebinding_drops_obsolete_reads(true, true);
+}
+
+#[test]
+fn dynamic_name_binding_change_retires_observations() {
+    let mut e = Engine::new(TestWorkbook::new(), canonical_cfg());
+    e.set_cell_value("Sheet1", 1, 1, lit_num(10.0)).unwrap();
+    e.set_cell_value("Sheet1", 2, 1, lit_num(20.0)).unwrap();
+    e.define_name(
+        "Target",
+        NamedDefinition::Literal(LiteralValue::Text("A1".into())),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    e.define_name(
+        "DynamicName",
+        named_formula_definition("=INDIRECT(Target)"),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    e.set_cell_formula("Sheet1", 1, 2, parse("=DynamicName").unwrap())
+        .unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(10.0)));
+    let vertex = e
+        .graph
+        .resolve_name_entry_in_scope("DynamicName", NameScope::Workbook)
+        .unwrap()
+        .vertex;
+    assert!(e.graph.authority_host().observed(vertex).is_some());
+    let revision = e.graph.authority_host().rev_dyn();
+    e.update_name(
+        "Target",
+        NamedDefinition::Literal(LiteralValue::Text("A2".into())),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    e.set_cell_formula("Sheet1", 1, 1, parse("=DynamicName").unwrap())
+        .unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 1), Some(lit_num(20.0)));
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(20.0)));
+    assert!(e.graph.authority_host().rev_dyn() > revision);
+}
+
+fn transitive_name_observation_case(
+    hops: usize,
+    delete_redefine: bool,
+    targeted: bool,
+    grid_mask: u32,
+    missing_window: bool,
+) {
+    use crate::engine::EvaluationTarget;
+
+    let mut e = Engine::new(TestWorkbook::new(), canonical_cfg());
+    for (row, value) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
+        e.set_cell_value("Sheet1", row, 1, lit_num(value)).unwrap();
+    }
+    e.define_name(
+        "Target",
+        NamedDefinition::Literal(LiteralValue::Text("A1".into())),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    let mut previous = "Target".to_owned();
+    for i in 0..hops {
+        if grid_mask & (1 << i) != 0 {
+            let row = i as u32 + 1;
+            e.set_cell_formula("Sheet1", row, 3, parse(format!("={previous}")).unwrap())
+                .unwrap();
+            previous = format!("C{row}");
+        } else {
+            let alias = format!("AliasTarget{i}");
+            e.define_name(
+                &alias,
+                named_formula_definition(&format!("={previous}")),
+                NameScope::Workbook,
+            )
+            .unwrap();
+            previous = alias;
+        }
+    }
+    for (name, formula, col) in [
+        ("DynamicName", format!("=INDIRECT({previous})"), 2),
+        ("OtherName", "=INDIRECT(\"A3\")".into(), 4),
+    ] {
+        e.define_name(
+            name,
+            named_formula_definition(&formula),
+            NameScope::Workbook,
+        )
+        .unwrap();
+        e.set_cell_formula("Sheet1", 1, col, parse(format!("={name}")).unwrap())
+            .unwrap();
+    }
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(10.0)));
+    let vertex = e
+        .graph
+        .resolve_name_entry_in_scope("DynamicName", NameScope::Workbook)
+        .unwrap()
+        .vertex;
+    let other = e
+        .graph
+        .resolve_name_entry_in_scope("OtherName", NameScope::Workbook)
+        .unwrap()
+        .vertex;
+    assert!(e.graph.authority_host().observed(vertex).is_some());
+    let other_reads = e.graph.authority_host().observed(other).unwrap().to_vec();
+    let revision = e.graph.authority_host().rev_dyn();
+    let replacement = NamedDefinition::Literal(LiteralValue::Text("A2".into()));
+    let mut retired_in_missing_window = true;
+    let mut revision_advanced_in_missing_window = true;
+    if delete_redefine {
+        e.delete_name("Target", NameScope::Workbook).unwrap();
+        if missing_window {
+            retired_in_missing_window = e.graph.authority_host().observed(vertex).is_none();
+            revision_advanced_in_missing_window = e.graph.authority_host().rev_dyn() > revision;
+            assert_eq!(
+                e.graph.authority_host().observed(other),
+                Some(other_reads.as_slice())
+            );
+            let stats = e.evaluate_all().unwrap();
+            assert_eq!(stats.cycle_errors, 0);
+            let missing_value = e.get_cell_value("Sheet1", 1, 2);
+            assert!(
+                // INDIRECT propagates the stored #NAME? from the missing binding.
+                matches!(&missing_value, Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Name),
+                "missing binding value: {missing_value:?}"
+            );
+        }
+        e.define_name("Target", replacement, NameScope::Workbook)
+            .unwrap();
+    } else {
+        e.update_name("Target", replacement, NameScope::Workbook)
+            .unwrap();
+    }
+    let retired_before_plan = e.graph.authority_host().observed(vertex).is_none();
+    let revision_after_change = e.graph.authority_host().rev_dyn();
+    assert_eq!(
+        e.graph.authority_host().observed(other),
+        Some(other_reads.as_slice())
+    );
+    e.set_cell_formula("Sheet1", 1, 1, parse("=DynamicName").unwrap())
+        .unwrap();
+    let mut failures = Vec::new();
+    for request in 0..3 {
+        let stats = if targeted {
+            e.evaluate_targets(&[EvaluationTarget::Cell {
+                sheet: "Sheet1".into(),
+                row: 1,
+                col: 2,
+            }])
+        } else {
+            e.evaluate_all()
+        }
+        .unwrap();
+        let b1 = e.get_cell_value("Sheet1", 1, 2);
+        if b1 != Some(lit_num(20.0)) || stats.cycle_errors != 0 {
+            failures.push(format!(
+                "request={request}, B1={b1:?}, cycles={}",
+                stats.cycle_errors
+            ));
+        }
+        // B1-only demand leaves the independent A1 reader for a full request.
+        let stats = e.evaluate_all().unwrap();
+        for col in [1, 2] {
+            let actual = e.get_cell_value("Sheet1", 1, col);
+            if actual != Some(lit_num(20.0)) || stats.cycle_errors != 0 {
+                failures.push(format!(
+                    "retry={request}, col={col}, actual={actual:?}, cycles={}",
+                    stats.cycle_errors
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "hops={hops}, grid_mask={grid_mask}, delete_redefine={delete_redefine}, missing_window={missing_window}, targeted={targeted}; expected 20 without cycles:\n{}",
+        failures.join("\n")
+    );
+    assert!(
+        retired_in_missing_window,
+        "deleted binding retained old consumer observations before the missing-binding request"
+    );
+    assert!(
+        revision_advanced_in_missing_window,
+        "dynamic revision did not advance before the missing-binding request"
+    );
+    assert!(
+        retired_before_plan,
+        "transitive binding consumer retained obsolete reads"
+    );
+    assert!(
+        revision_after_change > revision,
+        "dynamic schedule revision did not advance"
+    );
+    assert_eq!(
+        e.graph.authority_host().observed(other),
+        Some(other_reads.as_slice())
+    );
+}
+
+macro_rules! transitive_name_observation_tests {
+    ($(($name:ident, $hops:expr, $delete:expr, $targeted:expr)),* $(,)?) => {
+        $(#[test]
+        fn $name() {
+            transitive_name_observation_case($hops, $delete, $targeted, 0, false);
+        })*
+    };
+}
+
+transitive_name_observation_tests!(
+    (transitive_name_observations_0_update_full, 0, false, false),
+    (
+        transitive_name_observations_0_update_targeted,
+        0,
+        false,
+        true
+    ),
+    (transitive_name_observations_0_redefine_full, 0, true, false),
+    (
+        transitive_name_observations_0_redefine_targeted,
+        0,
+        true,
+        true
+    ),
+    (transitive_name_observations_1_update_full, 1, false, false),
+    (
+        transitive_name_observations_1_update_targeted,
+        1,
+        false,
+        true
+    ),
+    (transitive_name_observations_1_redefine_full, 1, true, false),
+    (
+        transitive_name_observations_1_redefine_targeted,
+        1,
+        true,
+        true
+    ),
+    (transitive_name_observations_2_update_full, 2, false, false),
+    (
+        transitive_name_observations_2_update_targeted,
+        2,
+        false,
+        true
+    ),
+    (transitive_name_observations_2_redefine_full, 2, true, false),
+    (
+        transitive_name_observations_2_redefine_targeted,
+        2,
+        true,
+        true
+    ),
+    (transitive_name_observations_3_update_full, 3, false, false),
+    (
+        transitive_name_observations_3_update_targeted,
+        3,
+        false,
+        true
+    ),
+    (transitive_name_observations_3_redefine_full, 3, true, false),
+    (
+        transitive_name_observations_3_redefine_targeted,
+        3,
+        true,
+        true
+    ),
+);
+
+macro_rules! mixed_grid_binding_tests {
+    ($(($name:ident, $hops:expr, $grid:expr, $delete:expr, $missing:expr, $targeted:expr)),* $(,)?) => {
+        $(#[test]
+        fn $name() {
+            transitive_name_observation_case($hops, $delete, $targeted, $grid, $missing);
+        })*
+    };
+}
+
+mixed_grid_binding_tests!(
+    (
+        mixed_grid_binding_grid_update_full,
+        1,
+        1,
+        false,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_update_targeted,
+        1,
+        1,
+        false,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_redefine_full,
+        1,
+        1,
+        true,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_redefine_targeted,
+        1,
+        1,
+        true,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_missing_full,
+        1,
+        1,
+        true,
+        true,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_missing_targeted,
+        1,
+        1,
+        true,
+        true,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_name_update_full,
+        2,
+        1,
+        false,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_name_update_targeted,
+        2,
+        1,
+        false,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_name_redefine_full,
+        2,
+        1,
+        true,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_name_redefine_targeted,
+        2,
+        1,
+        true,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_name_missing_full,
+        2,
+        1,
+        true,
+        true,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_name_missing_targeted,
+        2,
+        1,
+        true,
+        true,
+        true
+    ),
+    (
+        mixed_grid_binding_name_grid_update_full,
+        2,
+        2,
+        false,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_name_grid_update_targeted,
+        2,
+        2,
+        false,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_name_grid_redefine_full,
+        2,
+        2,
+        true,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_name_grid_redefine_targeted,
+        2,
+        2,
+        true,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_name_grid_missing_full,
+        2,
+        2,
+        true,
+        true,
+        false
+    ),
+    (
+        mixed_grid_binding_name_grid_missing_targeted,
+        2,
+        2,
+        true,
+        true,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_name_grid_update_full,
+        3,
+        5,
+        false,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_name_grid_update_targeted,
+        3,
+        5,
+        false,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_name_grid_redefine_full,
+        3,
+        5,
+        true,
+        false,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_name_grid_redefine_targeted,
+        3,
+        5,
+        true,
+        false,
+        true
+    ),
+    (
+        mixed_grid_binding_grid_name_grid_missing_full,
+        3,
+        5,
+        true,
+        true,
+        false
+    ),
+    (
+        mixed_grid_binding_grid_name_grid_missing_targeted,
+        3,
+        5,
+        true,
+        true,
+        true
+    ),
+);
+
+#[test]
+fn dynamic_name_removal_retires_observations() {
+    for sheet_scoped in [false, true] {
+        let mut e = Engine::new(TestWorkbook::new(), canonical_cfg());
+        let scope = if sheet_scoped {
+            NameScope::Sheet(e.sheet_id("Sheet1").unwrap())
+        } else {
+            NameScope::Workbook
+        };
+        e.set_cell_value("Sheet1", 1, 1, lit_num(10.0)).unwrap();
+        e.define_name(
+            "DynamicName",
+            named_formula_definition("=INDIRECT(\"A1\")"),
+            scope,
+        )
+        .unwrap();
+        e.set_cell_formula("Sheet1", 1, 2, parse("=DynamicName").unwrap())
+            .unwrap();
+        e.evaluate_all().unwrap();
+        let vertex = e
+            .graph
+            .resolve_name_entry_in_scope("DynamicName", scope)
+            .unwrap()
+            .vertex;
+        assert!(e.graph.authority_host().observed(vertex).is_some());
+        let revision = e.graph.authority_host().rev_dyn();
+        e.delete_name("DynamicName", scope).unwrap();
+        assert!(
+            e.graph.authority_host().observed(vertex).is_none(),
+            "deleted name kept observations"
+        );
+        assert!(e.graph.authority_host().rev_dyn() > revision);
+        e.define_name(
+            "DynamicName",
+            NamedDefinition::Literal(lit_num(20.0)),
+            scope,
+        )
+        .unwrap();
+        e.set_cell_formula("Sheet1", 1, 1, parse("=DynamicName").unwrap())
+            .unwrap();
+        e.evaluate_all().unwrap();
+        assert_eq!(e.get_cell_value("Sheet1", 1, 1), Some(lit_num(20.0)));
+        assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(20.0)));
+    }
+}
+
+#[test]
+fn volatile_formula_name_recalculates_and_updates_classification() {
+    let mut e = Engine::new(TestWorkbook::new(), canonical_cfg());
+    e.define_name(
+        "RandomName",
+        named_formula_definition("=RAND()"),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    e.set_cell_formula("Sheet1", 1, 2, parse("=RandomName").unwrap())
+        .unwrap();
+    e.set_workbook_seed(10);
+    e.evaluate_all().unwrap();
+    let first = e.get_cell_value("Sheet1", 1, 2);
+    e.set_workbook_seed(11);
+    e.evaluate_all().unwrap();
+    assert_ne!(e.get_cell_value("Sheet1", 1, 2), first);
+    e.update_name(
+        "RandomName",
+        NamedDefinition::Literal(lit_num(42.0)),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    e.evaluate_all().unwrap();
+    assert_eq!(e.get_cell_value("Sheet1", 1, 2), Some(lit_num(42.0)));
+    let vertex = e
+        .graph
+        .resolve_name_entry("RandomName", e.sheet_id("Sheet1").unwrap())
+        .unwrap()
+        .vertex;
+    assert!(!e.graph.is_volatile(vertex));
+    assert!(!e.graph.is_dynamic(vertex));
+    e.update_name(
+        "RandomName",
+        named_formula_definition("=RAND()"),
+        NameScope::Workbook,
+    )
+    .unwrap();
+    e.evaluate_all().unwrap();
+    assert!(e.graph.is_volatile(vertex));
 }
 
 #[test]
@@ -2962,4 +4026,92 @@ fn public_delete_rows_of_named_formula_target_invalidates_to_ref_atomically() {
 #[test]
 fn public_delete_columns_of_named_formula_target_invalidates_to_ref_atomically() {
     assert_public_delete_of_named_target(false, DeleteTargetKind::Formula);
+}
+
+#[test]
+fn sheet_qualified_name_reaches_another_sheets_scoped_name() {
+    // Excel writes a sheet-scoped name used from another sheet as
+    // `Sheet2!Total`; it was #NAME? because the qualified text was looked up
+    // as one name.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Sheet1").unwrap();
+    engine.add_sheet("My Sheet").unwrap();
+    engine
+        .set_cell_value("My Sheet", 1, 1, LiteralValue::Number(42.0))
+        .unwrap();
+    let my_sheet = engine.sheet_id("My Sheet").unwrap();
+    let total = range_on(&mut engine, "My Sheet", (1, 1, 1, 1));
+    engine
+        .define_name(
+            "Total",
+            NamedDefinition::Range(total),
+            NameScope::Sheet(my_sheet),
+        )
+        .unwrap();
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        1,
+        &[
+            "='My Sheet'!Total*2",
+            "=Total",
+            "=IFERROR('My Sheet'!Total,0)",
+        ],
+    );
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(84.0)));
+    // Unqualified, the name is not visible from Sheet1.
+    assert!(matches!(
+        engine.get_cell_value("Sheet1", 2, 1),
+        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Name
+    ));
+    assert_eq!(engine.get_cell_value("Sheet1", 3, 1), Some(lit_num(42.0)));
+
+    // An edit to the named cell reaches the qualified reference.
+    engine
+        .set_cell_value("My Sheet", 1, 1, LiteralValue::Number(5.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.get_cell_value("Sheet1", 1, 1), Some(lit_num(10.0)));
+}
+#[test]
+fn defined_names_bound_a_range_with_the_range_operator() {
+    // `First:Last` is the range between the cells two names refer to, as in
+    // Excel; it was #N/IMPL. A name may meet a plain cell as well.
+    let mut engine = Engine::new(TestWorkbook::new(), canonical_cfg());
+    engine.add_sheet("Sheet1").unwrap();
+    engine
+        .set_cell_value("Sheet1", 1, 1, LiteralValue::Text("x".into()))
+        .unwrap();
+    engine
+        .set_cell_value("Sheet1", 3, 1, LiteralValue::Number(5.0))
+        .unwrap();
+    let sheet1 = engine.sheet_id("Sheet1").unwrap();
+    for (name, row) in [("First", 1), ("Last", 3)] {
+        engine
+            .define_name(
+                name,
+                NamedDefinition::Cell(CellRef::new(sheet1, Coord::from_excel(row, 1, true, true))),
+                NameScope::Workbook,
+            )
+            .unwrap();
+    }
+    set_formulas(
+        &mut engine,
+        "Sheet1",
+        4,
+        &[
+            "=COUNTBLANK(First:Last)",
+            "=ROWS(First:Last)",
+            "=SUM(First:A3)",
+            "=COUNTA(A1:Last)",
+        ],
+    );
+    engine.evaluate_all().unwrap();
+    assert_column(
+        &engine,
+        "Sheet1",
+        4,
+        &[lit_num(1.0), lit_num(3.0), lit_num(5.0), lit_num(2.0)],
+    );
 }

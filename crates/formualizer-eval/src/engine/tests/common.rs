@@ -17,7 +17,7 @@ pub fn create_cell_ref_ast(sheet: Option<&str>, row: u32, col: u32) -> ASTNode {
 pub fn create_binary_op_ast(left: ASTNode, right: ASTNode, op: &str) -> ASTNode {
     ASTNode {
         node_type: ASTNodeType::BinaryOp {
-            op: op.to_string(),
+            op: op.try_into().unwrap(),
             left: Box::new(left),
             right: Box::new(right),
         },
@@ -61,4 +61,15 @@ pub fn graph_truth_eval_config() -> EvalConfig {
 
 pub fn graph_truth_graph() -> crate::engine::DependencyGraph {
     crate::engine::DependencyGraph::new_with_config(graph_truth_eval_config())
+}
+
+/// A formula that is just `value` (`=<literal>`). Legacy graph tests that
+/// needed a vertex at a cell used a value cell; value cells have no vertex
+/// since decision 27, so they use a literal formula.
+pub fn literal_ast(value: formualizer_common::LiteralValue) -> ASTNode {
+    ASTNode {
+        node_type: formualizer_parse::parser::ASTNodeType::Literal(value),
+        source_token: None,
+        contains_volatile: false,
+    }
 }

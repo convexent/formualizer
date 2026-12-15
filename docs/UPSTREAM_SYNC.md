@@ -115,6 +115,55 @@ merge):
 
 Version files were taken from upstream (`0.9.3`, parser track `3.1.2`).
 
+## Sync — 2026-12-15 (`sync/2026-12-15`, fork 0.9.6 → upstream 0.17.1, released as 0.17.2)
+
+Merged upstream tag `v0.17.1` (`6129e07e`). The fork was 1,312 commits behind
+and 24 ahead. Done for supermod #6112: upstream's 0.10.0 makes `ROUND`,
+`ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `MROUND` round Excel's 15-digit view, and
+0.17.0 compares numbers at 15 significant digits and gives `0` for a top-level
+sum that cancels to within 8 ULP. On supermod's corpus that takes the money
+cells that round to a different cent than exact arithmetic from 1,783 to 318,
+and those off by a cent or more from 1,249 to 0.
+
+**Every engine file is upstream's.** The fork carries no engine code after this
+sync:
+
+- `UNIQUE` case-insensitive comparison and read-time dedupe (fork #28, #29):
+  upstream has them (#833).
+- `set_formula_result_*` cached-value write (fork c6915809): dropped.
+  Production XLSX export now goes through upstream's native OOXML serializer,
+  not umya (upstream #644), so the carry no longer touches the path supermod
+  uses.
+- Targeted-evaluation fast path (fork #26): dropped. It doesn't compile against
+  upstream's reworked evaluator (graph methods it relies on are gone), and
+  upstream 0.17.1 is faster without it on supermod's workloads. Over 4,000
+  `evaluate_cell` calls with no prior full solve, 0.9.6 with #26 took 1.75s
+  (acme S11) and 203s (zapdex); 0.17.1 took 0.30s and 16s. On a workbook
+  already solved by `evaluate_all`, a clean read costs ~35µs on 0.17.1 against
+  ~0 with #26. supermod's sandbox solves once and then reads cells whose inputs
+  it has just changed, so it doesn't take the clean path.
+
+**Remaining fork-local carries** (the whole `git diff v0.17.1`):
+
+- `.github/workflows/release.yml`: the GitHub release depends only on the
+  wheel and sdist builds and attaches them (`files: dist/*`), instead of
+  waiting on crates.io, PyPI, npm and CLI publishing, which the fork cannot run
+  (fork #24, #25). supermod installs from these release assets via find-links.
+- Version files at 0.17.2, so the fork's wheels don't share a version with
+  upstream's PyPI 0.17.1. A later upstream 0.17.2 is a different build:
+  supermod's lock names this repository's release as the source, and its
+  dependency gate refuses a `formualizer` from anywhere else.
+- `scripts/tests/test_release_preflight.py` checks that release shape
+  (`files: dist/*` and the wheel artifacts) in place of upstream's CLI
+  archives.
+- The function reference pages' standing line names 0.17.2, and the content
+  date manifest follows. The example results stay upstream's: they are
+  generated on Linux, and macOS's libm differs in the 15th digit for a few
+  complex-number and statistics examples, so don't regenerate them on a Mac.
+- Upstream c836b77c (benchmark harness dependencies, #811), cherry-picked
+  because `npm audit` fails v0.17.1's lockfile. The next sync takes it as is.
+- `.gitignore`, the fork's past CHANGELOG entries and this file.
+
 ## Sync policy
 
 The fork should remain a **thin layer over upstream**, not an independent

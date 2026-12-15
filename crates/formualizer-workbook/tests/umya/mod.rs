@@ -3,6 +3,8 @@
 mod common;
 
 #[cfg(feature = "umya")]
+mod family_grouping;
+#[cfg(feature = "umya")]
 mod formula_cache_batch;
 #[cfg(feature = "umya")]
 mod formulas;
@@ -14,6 +16,8 @@ mod large;
 mod load_fast_batches;
 #[cfg(feature = "umya")]
 mod named_ranges;
+#[cfg(feature = "umya")]
+mod reader_panics;
 #[cfg(feature = "umya")]
 mod recalculate;
 #[cfg(feature = "umya")]

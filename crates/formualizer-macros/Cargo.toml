@@ -1,6 +1,6 @@
 [package]
 name = "formualizer-macros"
-version = "0.9.6"
+version = "0.17.2"
 edition = "2024"
 description = "Proc macros for authoring Formualizer built-ins (caps, schemas, and validation)"
 homepage.workspace = true
@@ -17,5 +17,3 @@ proc-macro = true
 [dependencies]
 syn   = { workspace = true, features = ["full"] }
 quote = "1.0"
-proc-macro2 = "1.0"
-formualizer-common = { workspace = true }

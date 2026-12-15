@@ -3,13 +3,15 @@
 //! Notes / Simplifications (documented for future refinement):
 //! - XLOOKUP supports: lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode]
 //!   * match_mode: 0 exact (default), -1 exact-or-next-smaller, 1 exact-or-next-larger, 2 wildcard (basic * ?)
-//!   * search_mode: 1 forward (default), -1 reverse; (2 / -2 binary not yet implemented -> treated as 1 / -1)
+//!   * search_mode: 1 forward (default), -1 reverse; 2 / -2 use linear scans.
+//!     Approximate -2 scans in reverse; exact/wildcard ±2 retain forward fallback.
+//!     Approximate mode validates ascending input, or descending input for -2.
 //!   * Wildcard mode (2) is case-insensitive and supports Excel-style escapes (~).
 //! - FILTER supports: array, include, [if_empty]; Shapes must be broadcast-compatible by rows (include is 1-D).
 //!   * include may be vertical column vector OR same sized 2D; we reduce any non-zero truthy cell to include row.
 //!   * if_empty omitted -> #CALC! per Excel when no matches.
 //! - UNIQUE supports: array, [by_col], [exactly_once]
-//!   * by_col TRUE -> operate column-wise returning unique columns (NYI -> returns #N/IMPL! if TRUE)
+//!   * by_col TRUE -> operate column-wise, preserving the input row axis
 //!   * exactly_once TRUE returns only values with count == 1 (supported in row-wise primitive set)
 //! - All functions return Array literal values (spills) – engine handles spill placement later.
 //!
@@ -20,7 +22,9 @@
 //! - PERFORMANCE: streaming FILTER without full materialization; UNIQUE using smallvec for tiny sets.
 
 use super::super::utils::collapse_if_scalar;
-use super::lookup_utils::{PreparedLookupMatcher, cmp_for_lookup, value_to_f64_lenient};
+use super::lookup_utils::{
+    PreparedLookupMatcher, SortKey, cmp_for_lookup, reference_extent, value_to_f64_lenient,
+};
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::engine::lookup_index_cache::LookupAxis;
 use crate::function::Function; // FnCaps imported via macro
@@ -29,40 +33,24 @@ use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 use std::collections::HashMap;
 
-/* ─────────────────── generated-array allocation guard ───────────────────
- *
- * Generator functions (SEQUENCE, RANDARRAY) materialize their full result
- * as `Vec<Vec<LiteralValue>>` before the engine ever sees it, so dimension
- * args taken from user input must be guarded BEFORE allocating — e.g.
- * `=SEQUENCE(1e6,1e6)` would otherwise attempt a 10^12-cell allocation.
- *
- * Cap rationale:
- * - Per-dimension: Excel sheet limits (1,048,576 rows × 16,384 cols — the
- *   same values as `EvalConfig::default().max_sheet_rows/max_sheet_cols`).
- *   A generated array larger than a sheet can never spill successfully
- *   (`SpillBoundsPolicy::Strict`), so it is `#NUM!` unconditionally.
- * - Total cells: 2^24 (16,777,216). `LiteralValue` is ≥32 bytes, so this
- *   already bounds the transient allocation near ~0.5 GiB — three orders
- *   of magnitude above the engine's default spill cap
- *   (`SpillConfig::max_spill_cells` = 10,000) which would reject the
- *   result downstream anyway. Anything larger risks OOM before that
- *   downstream guard can run.
- */
-const GENERATED_ARRAY_MAX_ROWS: i64 = 1_048_576;
-const GENERATED_ARRAY_MAX_COLS: i64 = 16_384;
-const GENERATED_ARRAY_MAX_CELLS: i64 = 1 << 24;
+// Generated-array allocation guard: shared with other materializing builtins;
+// the cap rationale lives next to the definition in `builtins::utils`.
+use super::super::utils::generated_array_too_large;
 
-/// Returns `Some(#NUM!)` when a `rows x cols` generated array exceeds the
-/// allocation guard; uses checked arithmetic so overflowing products fail
-/// closed. Callers have already rejected `rows <= 0 || cols <= 0`.
-fn generated_array_too_large(rows: i64, cols: i64) -> Option<ExcelError> {
-    if rows > GENERATED_ARRAY_MAX_ROWS || cols > GENERATED_ARRAY_MAX_COLS {
-        return Some(ExcelError::new(ExcelErrorKind::Num));
-    }
-    match rows.checked_mul(cols) {
-        Some(total) if total <= GENERATED_ARRAY_MAX_CELLS => None,
-        _ => Some(ExcelError::new(ExcelErrorKind::Num)),
-    }
+/// The `(rows, cols)` an XLOOKUP array argument declares.
+///
+/// Excel's length rule compares what the formula declares, not what the data
+/// occupies: `XLOOKUP(v,A1:A3,B1:B4)` is `#VALUE!` even when `B4` is blank,
+/// and `XLOOKUP(v,A:A,B1:B10)` is `#VALUE!` because `A:A` declares every row.
+/// A view is trimmed to the used region along an open (whole-column or
+/// whole-row) axis, so for a reference written in the formula the declared
+/// extent is read from the reference itself. Anything else (a computed array,
+/// a reference-returning function, a defined name) is measured by its view.
+fn declared_shape(handle: &ArgumentHandle<'_, '_>, view: (usize, usize)) -> (usize, usize) {
+    handle
+        .bare_reference()
+        .and_then(|reference| reference_extent(&reference))
+        .unwrap_or(view)
 }
 
 /* ───────────────────────── helpers ───────────────────────── */
@@ -107,7 +95,9 @@ pub struct XLookupFn;
 /// - In exact and wildcard modes, a blank lookup value selects only a blank candidate; numeric zero and empty text remain distinct.
 /// - `if_not_found` is optional; if omitted and no match exists, returns `#N/A`.
 /// - `match_mode`: `0` exact, `-1` exact-or-next-smaller, `1` exact-or-next-larger, `2` wildcard.
-/// - `search_mode`: `1` forward, `-1` reverse. Other modes are accepted with current fallback behavior.
+/// - `search_mode`: `1` forward, `-1` reverse; approximate `2`/`-2` use linear forward/reverse fallback with ascending/descending sorted input.
+/// - Exact/wildcard `2`/`-2` retain forward fallback. Approximate ties follow scan direction.
+/// - Approximate modes otherwise retain the ascending-input requirement.
 /// - `lookup_array` must be 1D. Invalid shape returns `#VALUE!`.
 /// - If `return_array` is multi-column or multi-row, the matched row/column is returned as a spill.
 ///
@@ -173,8 +163,8 @@ impl Function for XLookupFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // lookup_value
                 ArgSchema {
@@ -249,14 +239,35 @@ impl Function for XLookupFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.len() < 3 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
-        let lookup_value = args[0].value()?.into_literal();
+        // An array (or multi-cell range) of lookup values lifts the call, as
+        // in Excel: one lookup per element, each giving the first cell of its
+        // return row or column (`XLOOKUP(D1:D6, H1:H3, I1:J3)` is a column).
+        match args[0].value()?.into_literal() {
+            LiteralValue::Array(needles) => {
+                let cost = super::lookup_utils::lookup_cost(&args[1]);
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
+                    XLookupFn::lookup_one(args, ctx, needle)
+                })
+            }
+            lookup_value => XLookupFn::lookup_one(args, ctx, lookup_value),
+        }
+    }
+}
+
+impl XLookupFn {
+    /// One `XLOOKUP` of a single lookup value (the arity is already checked).
+    fn lookup_one<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+        lookup_value: LiteralValue,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if let LiteralValue::Error(ref e) = lookup_value {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 e.clone(),
@@ -273,6 +284,27 @@ impl Function for XLookupFn {
 
         let (lookup_rows, lookup_cols) = lookup_view.dims();
         let (ret_rows, ret_cols) = ret_view.dims();
+
+        // A lookup array and a return array of different declared lengths along
+        // the lookup axis are `#VALUE!` before any search, and `if_not_found`
+        // does not apply. A declared single column searches down, a declared
+        // single row across; a 2-D lookup array is rejected below.
+        let (declared_lookup_rows, declared_lookup_cols) =
+            declared_shape(&args[1], (lookup_rows, lookup_cols));
+        let (declared_ret_rows, declared_ret_cols) = declared_shape(&args[2], (ret_rows, ret_cols));
+        let length_mismatch = if declared_lookup_cols == 1 {
+            declared_lookup_rows != declared_ret_rows
+        } else if declared_lookup_rows == 1 {
+            declared_lookup_cols != declared_ret_cols
+        } else {
+            false
+        };
+        if length_mismatch {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new(ExcelErrorKind::Value)
+                    .with_message("XLOOKUP lookup_array and return_array differ in length"),
+            )));
+        }
 
         // XLOOKUP requires a 1-D lookup array (single row or single column).
         // If the lookup range is completely empty (used-region trimmed to 0),
@@ -313,24 +345,22 @@ impl Function for XLookupFn {
             )));
         }
 
-        let match_mode = if args.len() >= 5 {
-            match args[4].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
+        let mode = |idx: usize, default: f64, allowed: &[f64]| -> Result<i64, ExcelError> {
+            let number = if idx >= args.len() || args[idx].is_omitted() {
+                default
+            } else {
+                let value = args[idx].range_view_or_scalar()?.get_cell(0, 0);
+                crate::coercion::to_number_lenient(&value)?
+            };
+            if allowed.contains(&number) {
+                Ok(number as i64)
+            } else {
+                Err(ExcelError::new(ExcelErrorKind::Value))
             }
-        } else {
-            0
         };
-        let search_mode = if args.len() >= 6 {
-            match args[5].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 1,
-            }
-        } else {
-            1
-        };
+        let match_mode = mode(4, 0.0, &[-1.0, 0.0, 1.0, 2.0])?;
+        let search_mode = mode(5, 1.0, &[-2.0, -1.0, 1.0, 2.0])?;
+        let reverse = search_mode == -1 || search_mode == -2;
 
         let wildcard = match_mode == 2;
 
@@ -402,6 +432,9 @@ impl Function for XLookupFn {
                 f64::INFINITY
             };
 
+            // Preserve the existing sorted-input requirement for approximate
+            // lookup, with descending order for -2. Validate in physical order
+            // separately from selection so reverse scans use the same contract.
             let mut prev: Option<LiteralValue> = None;
             for i in 0..lookup_len {
                 let cand = if vertical {
@@ -409,17 +442,31 @@ impl Function for XLookupFn {
                 } else {
                     lookup_view.get_cell(0, i)
                 };
-
                 if let Some(p) = prev.as_ref() {
-                    let sorted_ok =
-                        cmp_for_lookup(p, &cand, _ctx.date_system()).is_some_and(|o| o <= 0);
+                    let sorted_ok = cmp_for_lookup(p, &cand, _ctx.date_system())
+                        .is_some_and(|o| if search_mode == -2 { o >= 0 } else { o <= 0 });
                     if !sorted_ok {
                         return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                             ExcelError::new(ExcelErrorKind::Na),
                         )));
                     }
                 }
-                prev = Some(cand.clone());
+                prev = Some(cand);
+            }
+
+            // Linear selection deliberately retains the provider's directional
+            // duplicate policy; accepting ±2 does not imply a binary algorithm.
+            for offset in 0..lookup_len {
+                let i = if reverse {
+                    lookup_len - 1 - offset
+                } else {
+                    offset
+                };
+                let cand = if vertical {
+                    lookup_view.get_cell(i, 0)
+                } else {
+                    lookup_view.get_cell(0, i)
+                };
 
                 if cmp_for_lookup(&cand, &needle, _ctx.date_system()).is_some_and(|o| o == 0) {
                     found = Some(i);
@@ -567,8 +614,8 @@ impl Function for XMatchFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // lookup_value
                 ArgSchema {
@@ -623,14 +670,33 @@ impl Function for XMatchFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.len() < 2 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
-        let lookup_value = args[0].value()?.into_literal();
+        // An array of lookup values gives an array of positions, as in Excel.
+        match args[0].value()?.into_literal() {
+            LiteralValue::Array(needles) => {
+                let cost = super::lookup_utils::lookup_cost(&args[1]);
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
+                    XMatchFn::lookup_one(args, ctx, needle)
+                })
+            }
+            lookup_value => XMatchFn::lookup_one(args, ctx, lookup_value),
+        }
+    }
+}
+
+impl XMatchFn {
+    /// One `XMATCH` of a single lookup value (the arity is already checked).
+    fn lookup_one<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+        lookup_value: LiteralValue,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if let LiteralValue::Error(ref e) = lookup_value {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 e.clone(),
@@ -916,8 +982,8 @@ impl Function for SortFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // array
                 ArgSchema {
@@ -977,6 +1043,9 @@ impl Function for SortFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let (rows, cols) = view.dims();
+        if let Some(e) = view.materialization_error() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         if rows == 0 || cols == 0 {
             return Ok(crate::traits::CalcValue::Range(
                 crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
@@ -1013,7 +1082,10 @@ impl Function for SortFn {
 
         if by_col {
             // Sort columns by the specified row
-            let sort_row_idx = (sort_index - 1).max(0) as usize;
+            // i64::MIN (a saturated -1E300) maps past the end: #VALUE! below.
+            let sort_row_idx = sort_index
+                .checked_sub(1)
+                .map_or(usize::MAX, |i| i.max(0) as usize);
             if sort_row_idx >= rows {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Value),
@@ -1030,17 +1102,18 @@ impl Function for SortFn {
                 columns.push((c, col_vals));
             }
 
-            // Sort columns by the value in sort_row_idx
-            columns.sort_by(|a, b| {
-                let val_a = &a.1[sort_row_idx];
-                let val_b = &b.1[sort_row_idx];
-                let cmp = cmp_for_lookup(val_a, val_b, _ctx.date_system()).unwrap_or(0);
-                if ascending { cmp.cmp(&0) } else { 0.cmp(&cmp) }
-            });
+            // Sort columns by the value in sort_row_idx (Excel's total order;
+            // `sort_by` is stable, so ties keep their input order).
+            let date_system = _ctx.date_system();
+            let mut keyed: Vec<(SortKey, Vec<LiteralValue>)> = columns
+                .into_iter()
+                .map(|(_, col_vals)| (SortKey::new(&col_vals[sort_row_idx], date_system), col_vals))
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp_directed(&b.0, ascending));
 
             // Reconstruct the array with sorted columns
             let mut out: Vec<Vec<LiteralValue>> = vec![Vec::with_capacity(cols); rows];
-            for (_orig_idx, col_vals) in columns {
+            for (_key, col_vals) in keyed {
                 for (r, val) in col_vals.into_iter().enumerate() {
                     out[r].push(val);
                 }
@@ -1049,7 +1122,10 @@ impl Function for SortFn {
             Ok(collapse_if_scalar(out, _ctx.date_system()))
         } else {
             // Sort rows by the specified column
-            let sort_col_idx = (sort_index - 1).max(0) as usize;
+            // i64::MIN (a saturated -1E300) maps past the end: #VALUE! below.
+            let sort_col_idx = sort_index
+                .checked_sub(1)
+                .map_or(usize::MAX, |i| i.max(0) as usize);
             if sort_col_idx >= cols {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Value),
@@ -1066,17 +1142,25 @@ impl Function for SortFn {
                 row_data.push(row_vals);
             }
 
-            // Sort rows by the value in sort_col_idx
-            row_data.sort_by(|a, b| {
-                let val_a = &a[sort_col_idx];
-                let val_b = &b[sort_col_idx];
-                let cmp = cmp_for_lookup(val_a, val_b, _ctx.date_system()).unwrap_or(0);
-                if ascending { cmp.cmp(&0) } else { 0.cmp(&cmp) }
-            });
+            // Sort rows by the value in sort_col_idx (Excel's total order;
+            // `sort_by` is stable, so ties keep their input order).
+            let date_system = _ctx.date_system();
+            let mut keyed: Vec<(SortKey, Vec<LiteralValue>)> = row_data
+                .into_iter()
+                .map(|row| (SortKey::new(&row[sort_col_idx], date_system), row))
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp_directed(&b.0, ascending));
+            let row_data: Vec<Vec<LiteralValue>> = keyed.into_iter().map(|(_, row)| row).collect();
 
             Ok(collapse_if_scalar(row_data, _ctx.date_system()))
         }
     }
+}
+
+/// Integer option argument (GROUPBY / PIVOTBY codes) narrowed like a number
+/// argument is: saturating, so 4294967296 does not wrap to 0.
+fn saturating_i32(i: i64) -> i32 {
+    i.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /* ───────────────────────── SORTBY() ───────────────────────── */
@@ -1088,8 +1172,8 @@ pub struct SortByFn;
 /// `SORTBY` separates what is returned (`array`) from what determines ordering (`by_array`).
 ///
 /// # Remarks
-/// - Requires at least one `by_array` aligned to the row count of `array`.
-/// - `sort_order` defaults to ascending when omitted.
+/// - Column criteria sort rows; row criteria sort columns. All criteria must use the same axis.
+/// - `sort_order` must be `1` or `-1` and defaults to ascending when omitted.
 /// - Additional `by_array`/`sort_order` criteria are processed left-to-right.
 /// - Shape mismatches or invalid criteria return `#VALUE!`.
 /// - Returns a spilled sorted array.
@@ -1130,7 +1214,7 @@ pub struct SortByFn;
 ///   - q: "How are multiple sort criteria applied?"
 ///     a: "SORTBY evaluates criteria left-to-right, using later by_array values only when earlier criteria compare equal."
 ///   - q: "Why do I get #VALUE! with SORTBY?"
-///     a: "Each by_array must be one-dimensional and aligned to the primary array row count; mismatched shapes return #VALUE!."
+///     a: "Each by_array must be one-dimensional and aligned to the same row or column axis; mismatched shapes return #VALUE!."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: SORTBY
@@ -1154,8 +1238,8 @@ impl Function for SortByFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // array
                 ArgSchema {
@@ -1195,6 +1279,40 @@ impl Function for SortByFn {
         });
         &SCHEMA
     }
+    // The shared validator has a homogeneous repeating tail. SORTBY owns
+    // its alternating range/scalar schema, including a final omitted order.
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let base = self.arg_schema();
+        let schema: Vec<ArgSchema> = (0..args.len())
+            .map(|i| {
+                base[if i == 0 {
+                    0
+                } else if i % 2 == 1 {
+                    1
+                } else {
+                    2
+                }]
+                .clone()
+            })
+            .collect();
+        if let Err(e) = crate::args::validate_and_prepare(
+            args,
+            &schema,
+            crate::args::ValidationOptions {
+                warn_only: false,
+                min_args: 2,
+            },
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
+        self.eval(args, ctx)
+            .map(|value| self.apply_format_propagation(value))
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -1211,6 +1329,9 @@ impl Function for SortByFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let (rows, cols) = view.dims();
+        if let Some(e) = view.materialization_error() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         if rows == 0 || cols == 0 {
             return Ok(crate::traits::CalcValue::Range(
                 crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
@@ -1219,7 +1340,8 @@ impl Function for SortByFn {
 
         // Parse sort criteria: pairs of (by_array, sort_order)
         // Arguments after array: by_array1, [sort_order1], [by_array2], [sort_order2], ...
-        let mut sort_criteria: Vec<(Vec<LiteralValue>, bool)> = Vec::new();
+        let mut sort_criteria: Vec<(Vec<SortKey>, bool)> = Vec::new();
+        let mut vertical_axis = None;
         let mut arg_idx = 1;
 
         while arg_idx < args.len() {
@@ -1229,89 +1351,88 @@ impl Function for SortByFn {
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             };
             let (by_rows, by_cols) = by_view.dims();
+            if let Some(e) = by_view.materialization_error() {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+            }
 
-            // The by_array should be 1-D and match the number of rows in the main array
-            let by_values: Vec<LiteralValue> = if by_cols == 1 {
-                if by_rows != rows {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::new(ExcelErrorKind::Value),
-                    )));
-                }
-                (0..by_rows).map(|r| by_view.get_cell(r, 0)).collect()
-            } else if by_rows == 1 {
-                if by_cols != rows {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::new(ExcelErrorKind::Value),
-                    )));
-                }
-                (0..by_cols).map(|c| by_view.get_cell(0, c)).collect()
+            // A column criterion orders rows; a row criterion orders columns.
+            // A singleton criterion uses the matching singleton axis.
+            let vertical = if by_rows == 1 && by_cols == 1 {
+                vertical_axis.unwrap_or(rows == 1)
             } else {
+                by_cols == 1
+            };
+            let axis_len = if vertical { rows } else { cols };
+            let compatible = if vertical {
+                by_cols == 1 && by_rows == axis_len
+            } else {
+                by_rows == 1 && by_cols == axis_len
+            };
+            if !compatible || vertical_axis.is_some_and(|axis| axis != vertical) {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Value),
                 )));
-            };
-
+            }
+            vertical_axis = Some(vertical);
             arg_idx += 1;
 
-            // sort_order (optional)
+            // Slots alternate unconditionally: scalar references are orders,
+            // while a scalar in a by_array slot remains a criterion.
             let ascending = if arg_idx < args.len() {
-                // TODO(phase6): SORTBY parsing can mis-handle multi-criteria sort_order.
-                // Check if next arg is a number (sort_order) or a range (next by_array)
-                match args[arg_idx].value() {
-                    Ok(v) => {
-                        let lit = v.into_literal();
-                        match lit {
-                            LiteralValue::Int(i) => {
-                                arg_idx += 1;
-                                i >= 0
-                            }
-                            LiteralValue::Number(n) => {
-                                arg_idx += 1;
-                                n >= 0.0
-                            }
-                            _ => true, // Next arg is likely a range, use default ascending
-                        }
-                    }
-                    Err(_) => true,
+                let order = if args[arg_idx].is_omitted() {
+                    1.0
+                } else {
+                    let value = args[arg_idx].range_view_or_scalar()?.get_cell(0, 0);
+                    crate::coercion::to_number_lenient(&value)?
+                };
+                arg_idx += 1;
+                match order {
+                    1.0 => true,
+                    -1.0 => false,
+                    _ => return Err(ExcelError::new(ExcelErrorKind::Value)),
                 }
             } else {
                 true
             };
-
-            sort_criteria.push((by_values, ascending));
+            let keys = (0..axis_len)
+                .map(|i| {
+                    let value = if vertical {
+                        by_view.get_cell(i, 0)
+                    } else {
+                        by_view.get_cell(0, i)
+                    };
+                    SortKey::new(&value, _ctx.date_system())
+                })
+                .collect();
+            sort_criteria.push((keys, ascending));
         }
 
-        if sort_criteria.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
-
-        // Extract rows with their indices
-        let mut indexed_rows: Vec<(usize, Vec<LiteralValue>)> = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let mut row_vals: Vec<LiteralValue> = Vec::with_capacity(cols);
-            for c in 0..cols {
-                row_vals.push(view.get_cell(r, c));
-            }
-            indexed_rows.push((r, row_vals));
-        }
-
-        // Sort using all criteria
-        indexed_rows.sort_by(|a, b| {
-            for (by_values, ascending) in &sort_criteria {
-                let val_a = &by_values[a.0];
-                let val_b = &by_values[b.0];
-                let cmp = cmp_for_lookup(val_a, val_b, _ctx.date_system()).unwrap_or(0);
-                if cmp != 0 {
-                    return if *ascending { cmp.cmp(&0) } else { 0.cmp(&cmp) };
+        // Sort indices, then materialize the result once. All views retain
+        // their shared materialization-budget checks above.
+        let vertical = vertical_axis.unwrap_or(true);
+        let mut indices: Vec<usize> = (0..if vertical { rows } else { cols }).collect();
+        indices.sort_by(|a, b| {
+            for (keys, ascending) in &sort_criteria {
+                let ord = keys[*a].cmp_directed(&keys[*b], *ascending);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
                 }
             }
             std::cmp::Ordering::Equal
         });
-
-        // Extract sorted rows
-        let out: Vec<Vec<LiteralValue>> = indexed_rows.into_iter().map(|(_, row)| row).collect();
+        let out: Vec<Vec<LiteralValue>> = (0..rows)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| {
+                        if vertical {
+                            view.get_cell(indices[r], c)
+                        } else {
+                            view.get_cell(r, indices[c])
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
 
         Ok(collapse_if_scalar(out, _ctx.date_system()))
     }
@@ -1379,8 +1500,8 @@ impl Function for RandArrayFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // rows (default 1)
                 ArgSchema {
@@ -1492,7 +1613,7 @@ impl Function for RandArrayFn {
             )));
         }
 
-        if let Some(e) = generated_array_too_large(rows, cols) {
+        if let Some(e) = generated_array_too_large(rows, cols, ctx.materialized_array_cells()) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
 
@@ -1511,11 +1632,11 @@ impl Function for RandArrayFn {
                             ExcelError::new(ExcelErrorKind::Value),
                         )));
                     }
-                    let rand_int = rng.gen_range(min_int..=max_int);
+                    let rand_int = rng.random_range(min_int..=max_int);
                     LiteralValue::Int(rand_int)
                 } else {
                     // Generate random float in range [min, max)
-                    let rand_float = rng.r#gen::<f64>() * (max_val - min_val) + min_val;
+                    let rand_float = rng.random::<f64>() * (max_val - min_val) + min_val;
                     LiteralValue::Number(rand_float)
                 };
                 row_vec.push(value);
@@ -1550,7 +1671,7 @@ impl GroupAggregation {
     fn from_literal(val: &LiteralValue) -> Option<Self> {
         match val {
             LiteralValue::Text(s) => Self::from_str(s),
-            LiteralValue::Int(n) => Self::from_num(*n as i32),
+            LiteralValue::Int(n) => Self::from_num(saturating_i32(*n)),
             LiteralValue::Number(n) => Self::from_num(*n as i32),
             _ => None,
         }
@@ -1638,7 +1759,10 @@ impl GroupAggregation {
             }
             Self::Median => {
                 let mut sorted = values.to_vec();
-                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                sorted.sort_by(|a, b| {
+                    a.partial_cmp(b)
+                        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+                });
                 let mid = sorted.len() / 2;
                 if sorted.len().is_multiple_of(2) {
                     (sorted[mid - 1] + sorted[mid]) / 2.0
@@ -1688,7 +1812,9 @@ pub struct GroupByFn;
 /// # Remarks
 /// - `row_fields` and `values` must have the same row count.
 /// - Aggregation can be supplied as text (for example `"SUM"`) or numeric code.
-/// - Optional controls: `field_headers`, `total_depth`, `sort_order`.
+/// - Use `field_headers`, `total_depth`, and `sort_order` to control the result layout.
+/// - Unlike Excel's filter mode, a supplied `filter_array` returns `#VALUE!` in Formualizer.
+/// - A supplied `field_relationship` with multiple row fields also returns `#VALUE!`.
 /// - Invalid aggregation names/codes return `#VALUE!`.
 /// - Output is dynamic-array shaped and may include generated headers or totals.
 ///
@@ -1746,6 +1872,20 @@ pub struct GroupByFn;
 /// [formualizer-docgen:schema:end]
 impl Function for GroupByFn {
     func_caps!(PURE, MAY_SPILL);
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        // The documented filter/field-relationship slots and vector/callable
+        // selections belong here, not the scalar six-slot generic schema.
+        if !(3..=8).contains(&args.len()) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        self.eval(args, ctx)
+    }
     fn name(&self) -> &'static str {
         "GROUPBY"
     }
@@ -1756,8 +1896,8 @@ impl Function for GroupByFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // row_fields - range to group by
                 ArgSchema {
@@ -1851,51 +1991,103 @@ impl Function for GroupByFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        // Parse aggregation function
-        let agg_val = args[2].value()?.into_literal();
-        let aggregation = match GroupAggregation::from_literal(&agg_val) {
-            Some(a) => a,
-            None => {
+        // Core resolves actual function-provider intent while respecting real
+        // name/local bindings. Unknown binding presence is not absence proof:
+        // both metadata states remain uncertainty, without invoking a callback
+        // or changing the legacy value/error produced below.
+        if args[2].function_value_reference_intent().is_some() {
+            _ctx.report_unavailable_operation(
+                crate::operation_diagnostics::UnavailableOperation::UnverifiedFunctionMode {
+                    name: self.name().into(),
+                    mode: "function_reference_aggregation",
+                },
+            );
+        }
+        // Preserve the actual callable before literal conversion; a callback
+        // refusal is distinct from an invalid legacy aggregation selector.
+        let agg_value = args[2].value()?;
+        let callable_arity = agg_value.as_callable().map(|f| f.arity());
+        if callable_arity.is_some_and(|arity| arity != 1) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let agg_val = agg_value.into_literal();
+        if let LiteralValue::Error(error) = &agg_val
+            && callable_arity.is_none()
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                error.clone(),
+            )));
+        }
+        let aggregation_vector = if let LiteralValue::Array(rows) = &agg_val {
+            if rows.is_empty()
+                || rows[0].is_empty()
+                || !(rows.len() == 1 || rows.iter().all(|row| row.len() == 1))
+            {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value)
-                        .with_message("Invalid aggregation function"),
+                    ExcelError::new_value(),
                 )));
             }
-        };
-
-        // Parse optional parameters
-        let field_headers = if args.len() >= 4 {
-            match args[3].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 1,
+            if let Some(error) = rows.iter().flatten().find_map(|value| match value {
+                LiteralValue::Error(error) => Some(error.clone()),
+                _ => None,
+            }) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
             }
+            true
         } else {
-            1
+            false
         };
-
-        let total_depth = if args.len() >= 5 {
-            match args[4].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-
-        let sort_order = if args.len() >= 6 {
-            match args[5].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 0,
-            }
-        } else {
-            0
-        };
+        let aggregation = GroupAggregation::from_literal(&agg_val);
+        if aggregation.is_none() && callable_arity.is_none() && !aggregation_vector {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value().with_message("Invalid aggregation function"),
+            )));
+        }
 
         let (rf_rows, rf_cols) = row_fields_view.dims();
         let (val_rows, val_cols) = values_view.dims();
+        // Reuse the provider-owned integer/vector option admission; explicit
+        // omission retains its legacy numeric zero separately from auto intent.
+        let (field_headers, automatic_headers) = PivotByFn::option(args, 3, 1)?;
+        let (total_depth, automatic_totals) = PivotByFn::option(args, 4, 0)?;
+        let (sort_order, sort_vector) = PivotByFn::sort_option(args, 5, rf_cols, val_cols)?;
+        let (field_relationship, _) = PivotByFn::option(args, 7, 0)?;
+        if !(0..=3).contains(&field_headers)
+            || total_depth.unsigned_abs() as usize > rf_cols
+            || !(0..=1).contains(&field_relationship)
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let mut filter_selected = false;
+        if let Some(arg) = args.get(6)
+            && !arg.is_omitted()
+            && !matches!(arg.value()?.into_literal(), LiteralValue::Empty)
+        {
+            let filter = arg.range_view_or_scalar()?;
+            if filter.dims() != (rf_rows, 1) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new_value(),
+                )));
+            }
+            for row in 0..rf_rows {
+                match filter.get_cell(row, 0) {
+                    LiteralValue::Boolean(_) => {}
+                    LiteralValue::Error(error) => {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
+                    _ => {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                            ExcelError::new_value(),
+                        )));
+                    }
+                }
+            }
+            filter_selected = true;
+        }
 
         // Determine if we have headers
         let has_headers = field_headers == 1 || field_headers == 3;
@@ -1916,12 +2108,97 @@ impl Function for GroupByFn {
             ));
         }
 
+        let unverified = |mode| {
+            _ctx.report_unavailable_operation(
+                crate::operation_diagnostics::UnavailableOperation::UnverifiedFunctionMode {
+                    name: self.name().into(),
+                    mode,
+                },
+            )
+        };
+        // These branches refuse before grouping: do not attribute later,
+        // unexecuted defaults/hierarchy/sorts to a callback/filter refusal.
+        if callable_arity.is_some() || aggregation_vector || filter_selected || sort_vector {
+            if callable_arity.is_some() {
+                unverified("callable_aggregation");
+            } else if aggregation_vector {
+                unverified("aggregation_vector");
+            } else if filter_selected {
+                unverified("filter_array");
+            } else {
+                unverified("sort_vector");
+            }
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        if args.len() == 8 && rf_cols > 1 {
+            // The official GROUPBY contract distinguishes Hierarchy0 and
+            // Table1 here. Preserve the previous public VALUE refusal while
+            // reporting the actual unresolved relationship selection.
+            unverified("field_relationship");
+            if field_relationship == 1 && total_depth.unsigned_abs() > 1 {
+                // Table has no subtotal semantics. The reference does not
+                // establish whether this combination errors or ignores them.
+                unverified("table_subtotals");
+            }
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let aggregation = aggregation.expect("validated legacy aggregation selector");
+        if automatic_headers {
+            unverified("automatic_headers");
+        } else if field_headers == 1 {
+            unverified("header_display");
+        }
+        if automatic_totals {
+            unverified("automatic_totals");
+        }
+        if total_depth < 0 {
+            unverified("negative_total_depth");
+        }
+        if total_depth.unsigned_abs() > 1 {
+            unverified("subtotals");
+        }
+        if rf_cols > 1 {
+            unverified("row_hierarchy");
+        }
+        if sort_order.unsigned_abs() > 1 && sort_order.unsigned_abs() as usize <= rf_cols {
+            unverified("field_sort");
+        }
+
+        if sort_order.unsigned_abs() as usize > rf_cols {
+            _ctx.report_unavailable_operation(
+                crate::operation_diagnostics::UnavailableOperation::UnimplementedFunctionMode {
+                    name: self.name().into(),
+                    mode: "sort_by_value_column",
+                },
+            );
+        }
+
+        // Every cell of both ranges is read into the groups: hold them to the
+        // cell budget a dense copy would have, before anything is allocated.
+        // Key text is charged below, once per distinct key, so a uniform
+        // tail's text is not counted per cell here.
+        if let Some(error) = row_fields_view
+            .cell_materialization_error()
+            .or_else(|| values_view.cell_materialization_error())
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+        }
+        let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
+        let mut key_text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
+
         // Build groups: key -> list of values for each value column
         // For multi-column row_fields, concatenate keys
         let mut groups: std::collections::HashMap<String, Vec<Vec<f64>>> = HashMap::new();
         let mut group_order: Vec<String> = Vec::new();
 
         for r in data_start_row..rf_rows {
+            poll.advance((rf_cols + val_cols) as u64)?;
             // Build composite key from all row_field columns
             let mut key_parts: Vec<String> = Vec::with_capacity(rf_cols);
             for c in 0..rf_cols {
@@ -1937,6 +2214,10 @@ impl Function for GroupByFn {
 
             // Add to groups
             if !groups.contains_key(&key) {
+                // A key is held twice: in the map and in the output order.
+                if let Err(error) = key_text.charge_bytes(key.len() as u64, 2) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                }
                 group_order.push(key.clone());
                 groups.insert(key.clone(), vec![Vec::new(); val_cols]);
             }
@@ -1952,6 +2233,15 @@ impl Function for GroupByFn {
         // Sort groups if requested
         if sort_order != 0 {
             group_order.sort_by(|a, b| if sort_order > 0 { a.cmp(b) } else { b.cmp(a) });
+        }
+
+        // One row per group, a header and a total.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            group_order.len().saturating_add(2),
+            rf_cols.saturating_add(val_cols),
+            _ctx.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
 
         // Build output
@@ -1982,6 +2272,7 @@ impl Function for GroupByFn {
 
         // Add grouped data rows
         for key in &group_order {
+            poll.advance((rf_cols + val_cols) as u64)?;
             let mut row: Vec<LiteralValue> = Vec::new();
 
             // Add row field values (split composite key)
@@ -2016,6 +2307,7 @@ impl Function for GroupByFn {
 
             // Aggregate all values across all groups
             for c in 0..val_cols {
+                poll.advance(groups.len() as u64)?;
                 let mut all_vals: Vec<f64> = Vec::new();
                 for group_vals in groups.values() {
                     all_vals.extend(&group_vals[c]);
@@ -2047,6 +2339,77 @@ impl Function for GroupByFn {
 #[derive(Debug)]
 pub struct PivotByFn;
 
+impl PivotByFn {
+    // These options have provider-specific vector/blank semantics. Keep their
+    // admission and classification here rather than changing generic validation.
+    fn option<'a, 'b>(
+        args: &[ArgumentHandle<'a, 'b>],
+        index: usize,
+        default: i32,
+    ) -> Result<(i32, bool), ExcelError> {
+        let value = match args.get(index) {
+            // An explicitly omitted slot historically materializes as zero.
+            // Preserve that computed selection while retaining automatic intent.
+            Some(arg) if arg.is_omitted() => return Ok((0, true)),
+            Some(arg) => arg.value()?.into_literal(),
+            None => return Ok((default, true)),
+        };
+        match value {
+            LiteralValue::Empty => Ok((default, true)),
+            LiteralValue::Int(i) => i32::try_from(i)
+                .map(|i| (i, false))
+                .map_err(|_| ExcelError::new_value()),
+            LiteralValue::Number(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && n >= i32::MIN as f64
+                    && n <= i32::MAX as f64 =>
+            {
+                Ok((n as i32, false))
+            }
+            LiteralValue::Error(e) => Err(e),
+            _ => Err(ExcelError::new_value()),
+        }
+    }
+
+    fn sort_option<'a, 'b>(
+        args: &[ArgumentHandle<'a, 'b>],
+        index: usize,
+        fields: usize,
+        values: usize,
+    ) -> Result<(i32, bool), ExcelError> {
+        if let Some(arg) = args.get(index)
+            && let LiteralValue::Array(rows) = arg.value()?.into_literal()
+        {
+            if rows.is_empty()
+                || rows[0].is_empty()
+                || !(rows.len() == 1 || rows.iter().all(|r| r.len() == 1))
+            {
+                return Err(ExcelError::new_value());
+            }
+            for value in rows.iter().flatten() {
+                let n = match value {
+                    LiteralValue::Int(i) => *i as f64,
+                    LiteralValue::Number(n) => *n,
+                    LiteralValue::Error(e) => return Err(e.clone()),
+                    _ => return Err(ExcelError::new_value()),
+                };
+                if !n.is_finite() || n.fract() != 0.0 || n == 0.0 || n.abs() > fields as f64 {
+                    return Err(ExcelError::new_value());
+                }
+            }
+            // The legacy scalar path used zero for a vector; preserve that
+            // result, with a typed uncertainty receipt at the sort selection.
+            return Ok((0, true));
+        }
+        let (order, _) = Self::option(args, index, 0)?;
+        if order.unsigned_abs() as usize > fields + values {
+            return Err(ExcelError::new_value());
+        }
+        Ok((order, false))
+    }
+}
+
 /// Builds a pivot-style summary matrix from row fields, column fields, and values.
 ///
 /// `PIVOTBY` aggregates intersections of row keys and column keys into a dynamic result grid.
@@ -2056,7 +2419,7 @@ pub struct PivotByFn;
 /// - Aggregation accepts text names (for example `"SUM"`) or numeric codes.
 /// - Optional controls include header handling, row/column totals, and sort order.
 /// - Current implementation uses the first column of `col_fields` and `values` for aggregation.
-/// - Invalid setup returns `#VALUE!`.
+/// - Mismatched row counts and unsupported filter or callable aggregation options return `#VALUE!`.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -2120,6 +2483,20 @@ pub struct PivotByFn;
 /// [formualizer-docgen:schema:end]
 impl Function for PivotByFn {
     func_caps!(PURE, MAY_SPILL);
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        // All eleven slots are validated by this provider, including vectors,
+        // callable aggregation and omitted-in-place optional arguments.
+        if !(4..=11).contains(&args.len()) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        self.eval(args, ctx)
+    }
     fn name(&self) -> &'static str {
         "PIVOTBY"
     }
@@ -2130,8 +2507,8 @@ impl Function for PivotByFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // row_fields - range to group rows by
                 ArgSchema {
@@ -2262,72 +2639,107 @@ impl Function for PivotByFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        // Parse aggregation function
-        let agg_val = args[3].value()?.into_literal();
-        let aggregation = match GroupAggregation::from_literal(&agg_val) {
-            Some(a) => a,
-            None => {
+        // Inspect typed Core intent before ordinary value evaluation can lose
+        // function-as-value identity to a name error. Even when binding
+        // presence is unknown this is only uncertainty, never absence proof.
+        if args[3].function_value_reference_intent().is_some() {
+            _ctx.report_unavailable_operation(
+                crate::operation_diagnostics::UnavailableOperation::UnverifiedFunctionMode {
+                    name: self.name().into(),
+                    mode: "function_reference_aggregation",
+                },
+            );
+        }
+        // Preserve callables until their actual selection seam. Converting one
+        // to a literal first loses the distinction from an invalid aggregator.
+        let agg_value = args[3].value()?;
+        let callable_arity = agg_value.as_callable().map(|f| f.arity());
+        if callable_arity.is_some_and(|n| n != 1 && n != 2) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let agg_val = agg_value.into_literal();
+        if let LiteralValue::Error(e) = &agg_val
+            && callable_arity.is_none()
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                e.clone(),
+            )));
+        }
+        let aggregation_vector = if let LiteralValue::Array(rows) = &agg_val {
+            if rows.is_empty()
+                || rows[0].is_empty()
+                || !(rows.len() == 1 || rows.iter().all(|row| row.len() == 1))
+            {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value)
-                        .with_message("Invalid aggregation function"),
+                    ExcelError::new_value(),
                 )));
             }
-        };
-
-        // Parse optional parameters
-        let field_headers = if args.len() >= 5 {
-            match args[4].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 1,
+            if let Some(error) = rows.iter().flatten().find_map(|value| match value {
+                LiteralValue::Error(e) => Some(e.clone()),
+                _ => None,
+            }) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
             }
+            true
         } else {
-            1
+            false
         };
-
-        let row_total_depth = if args.len() >= 6 {
-            match args[5].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-
-        let row_sort_order = if args.len() >= 7 {
-            match args[6].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-
-        let col_total_depth = if args.len() >= 8 {
-            match args[7].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-
-        let col_sort_order = if args.len() >= 9 {
-            match args[8].value()?.into_literal() {
-                LiteralValue::Int(i) => i as i32,
-                LiteralValue::Number(n) => n as i32,
-                _ => 0,
-            }
-        } else {
-            0
-        };
+        let aggregation = GroupAggregation::from_literal(&agg_val);
+        if aggregation.is_none() && callable_arity.is_none() && !aggregation_vector {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value().with_message("Invalid aggregation function"),
+            )));
+        }
 
         let (rf_rows, rf_cols) = row_fields_view.dims();
-        let (cf_rows, _cf_cols) = col_fields_view.dims();
-        let (val_rows, _val_cols) = values_view.dims();
+        let (cf_rows, cf_cols) = col_fields_view.dims();
+        let (val_rows, val_cols) = values_view.dims();
+
+        let (field_headers, automatic_headers) = Self::option(args, 4, 1)?;
+        let (row_total_depth, automatic_row_totals) = Self::option(args, 5, 0)?;
+        let (col_total_depth, automatic_column_totals) = Self::option(args, 7, 0)?;
+        let (row_sort_order, row_sort_vector) = Self::sort_option(args, 6, rf_cols, val_cols)?;
+        let (col_sort_order, column_sort_vector) = Self::sort_option(args, 8, cf_cols, val_cols)?;
+        let (relative_to, relative_default) = Self::option(args, 10, 0)?;
+        if !(0..=3).contains(&field_headers)
+            || row_total_depth.unsigned_abs() as usize > rf_cols
+            || col_total_depth.unsigned_abs() as usize > cf_cols
+            || !(0..=4).contains(&relative_to)
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        // Validate the documented Boolean column before reporting an ignored
+        // filter. Do not classify an incompatible mask as valid unavailable.
+        let mut filter_selected = false;
+        if let Some(arg) = args.get(9) {
+            let value = arg.value()?.into_literal();
+            if !arg.is_omitted() && !matches!(value, LiteralValue::Empty) {
+                let view = arg.range_view_or_scalar()?;
+                if view.dims() != (rf_rows, 1) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        ExcelError::new_value(),
+                    )));
+                }
+                for r in 0..rf_rows {
+                    match view.get_cell(r, 0) {
+                        LiteralValue::Boolean(_) => {}
+                        LiteralValue::Error(e) => {
+                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                        }
+                        _ => {
+                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                                ExcelError::new_value(),
+                            )));
+                        }
+                    }
+                }
+                filter_selected = true;
+            }
+        }
 
         // Validate dimensions
         if rf_rows != cf_rows || rf_rows != val_rows {
@@ -2346,16 +2758,148 @@ impl Function for PivotByFn {
             ));
         }
 
+        use crate::operation_diagnostics::UnavailableOperation;
+        let known = |mode| {
+            _ctx.report_unavailable_operation(UnavailableOperation::UnimplementedFunctionMode {
+                name: self.name().into(),
+                mode,
+            })
+        };
+        let unverified = |mode| {
+            _ctx.report_unavailable_operation(UnavailableOperation::UnverifiedFunctionMode {
+                name: self.name().into(),
+                mode,
+            })
+        };
+
+        if callable_arity.is_some() || aggregation_vector {
+            if aggregation_vector {
+                unverified("aggregation_vector");
+            } else {
+                known("callable_aggregation");
+                if callable_arity == Some(2) {
+                    unverified("relative_to");
+                }
+            }
+            // The old literal conversion rejected these requests with VALUE.
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        if filter_selected {
+            known("filter_array");
+            // Public dispatch previously refused this valid tenth slot with
+            // VALUE. Admission now reaches this precise validated refusal.
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        let aggregation = aggregation.expect("validated aggregation");
+
+        if row_sort_vector || column_sort_vector {
+            if row_sort_vector {
+                unverified("row_sort_vector");
+            }
+            if column_sort_vector {
+                unverified("column_sort_vector");
+            }
+            // The public schema previously refused vectors; preserve VALUE
+            // until vector-sort semantics are established.
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
+        if automatic_headers {
+            let inferred = match (values_view.get_cell(0, 0), values_view.get_cell(1, 0)) {
+                (LiteralValue::Text(_), LiteralValue::Int(_) | LiteralValue::Number(_)) => {
+                    Some(true)
+                }
+                (LiteralValue::Int(_) | LiteralValue::Number(_), _) => Some(false),
+                _ => None,
+            };
+            if inferred.is_some_and(|expected| expected != has_headers) {
+                known("automatic_headers");
+            } else {
+                unverified("automatic_headers");
+            }
+        } else if field_headers == 1 {
+            unverified("header_display");
+        }
+        if automatic_row_totals {
+            known("automatic_row_totals");
+        }
+        if automatic_column_totals {
+            known("automatic_column_totals");
+        }
+        if row_total_depth < 0 {
+            known("negative_row_total_depth");
+        }
+        if col_total_depth < 0 {
+            known("negative_column_total_depth");
+        }
+        if row_total_depth.unsigned_abs() > 1 {
+            unverified("row_subtotals");
+        }
+        if col_total_depth.unsigned_abs() > 1 {
+            unverified("column_subtotals");
+        }
+        if rf_cols > 1 {
+            unverified("row_hierarchy");
+        }
+        if cf_cols > 1 {
+            unverified("column_hierarchy");
+        }
+        if row_sort_order.unsigned_abs() as usize > rf_cols {
+            known("row_sort_by_value_column");
+        } else if row_sort_order.unsigned_abs() > 1 {
+            unverified("row_field_sort");
+        }
+        if col_sort_order.unsigned_abs() as usize > cf_cols {
+            unverified("column_sort_by_value_column");
+        } else if col_sort_order.unsigned_abs() > 1 {
+            unverified("column_field_sort");
+        }
+        // A scalar legacy aggregator has one input; relative_to has no effect
+        // for that branch. Two-input callbacks select it above.
+
+        if cf_cols > 1 {
+            _ctx.report_unavailable_operation(
+                crate::operation_diagnostics::UnavailableOperation::UnimplementedFunctionMode {
+                    name: self.name().into(),
+                    mode: "multiple_column_fields",
+                },
+            );
+        }
+        if val_cols > 1 {
+            _ctx.report_unavailable_operation(
+                crate::operation_diagnostics::UnavailableOperation::UnimplementedFunctionMode {
+                    name: self.name().into(),
+                    mode: "multiple_values",
+                },
+            );
+        }
+
         // Collect unique row and column keys
         let mut row_keys: Vec<String> = Vec::new();
         let mut col_keys: Vec<String> = Vec::new();
         let mut row_key_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut col_key_set: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+        // The row fields are read whole; the column fields and the values by
+        // their first column, one cell of each per row of the row fields.
+        if let Some(error) = row_fields_view.cell_materialization_error() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+        }
+        let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
+        let mut key_text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
+
         // Build pivot data: (row_key, col_key) -> values
         let mut pivot_data: HashMap<(String, String), Vec<f64>> = HashMap::new();
 
         for r in data_start_row..rf_rows {
+            poll.advance(rf_cols as u64 + 2)?;
             // Build row key
             let mut row_key_parts: Vec<String> = Vec::with_capacity(rf_cols);
             for c in 0..rf_cols {
@@ -2380,8 +2924,19 @@ impl Function for PivotByFn {
                 col_keys.push(col_key.clone());
             }
 
-            // Add to pivot data
-            let entry = pivot_data.entry((row_key, col_key)).or_default();
+            // Add to pivot data. A new pair of keys is held by the map.
+            let entry = match pivot_data.entry((row_key, col_key)) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (row_key, col_key) = entry.key();
+                    if let Err(error) =
+                        key_text.charge_bytes(row_key.len() as u64 + col_key.len() as u64, 1)
+                    {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                    }
+                    entry.insert(Vec::new())
+                }
+            };
             if let Some(v) = val {
                 entry.push(v);
             }
@@ -2405,6 +2960,17 @@ impl Function for PivotByFn {
                     b.cmp(a)
                 }
             });
+        }
+
+        // The grid is one row per row key by one column per column key (plus
+        // headers and totals), which can be far larger than the input: `n`
+        // rows with distinct keys on both axes make an `n x n` grid.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            row_keys.len().saturating_add(2),
+            rf_cols.saturating_add(col_keys.len()).saturating_add(1),
+            _ctx.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
         }
 
         // Build output grid
@@ -2444,6 +3010,7 @@ impl Function for PivotByFn {
             // Values for each column
             let mut row_total_vals: Vec<f64> = Vec::new();
             for col_key in &col_keys {
+                poll.tick()?;
                 let key = (row_key.clone(), col_key.clone());
                 let vals = pivot_data.get(&key).map(|v| v.as_slice()).unwrap_or(&[]);
                 let result = aggregation.apply(vals);
@@ -2487,6 +3054,7 @@ impl Function for PivotByFn {
             for col_key in &col_keys {
                 let mut col_vals: Vec<f64> = Vec::new();
                 for row_key in &row_keys {
+                    poll.tick()?;
                     let key = (row_key.clone(), col_key.clone());
                     if let Some(vals) = pivot_data.get(&key) {
                         col_vals.extend(vals);
@@ -2601,8 +3169,8 @@ impl Function for FilterFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // array
                 ArgSchema {
@@ -2656,10 +3224,13 @@ impl Function for FilterFn {
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
-        let array_view = args[0].range_view_or_scalar()?;
-        let include_view = args[1].range_view_or_scalar()?;
+        let array_view = args[0].range_view_or_scalar_with_sheet_bounds()?;
+        let include_view = args[1].range_view_or_scalar_with_sheet_bounds()?;
 
         let (array_rows, array_cols) = array_view.dims();
+        if let Some(e) = array_view.cell_materialization_error() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         if array_rows == 0 || array_cols == 0 {
             return Ok(crate::traits::CalcValue::Range(
                 crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
@@ -2667,29 +3238,130 @@ impl Function for FilterFn {
         }
 
         let (include_rows, include_cols) = include_view.dims();
+        if let Some(e) = include_view.cell_materialization_error() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         if include_rows != array_rows && include_rows != 1 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
 
-        let mut result: Vec<Vec<LiteralValue>> = Vec::new();
-        for r in 0..array_rows {
-            let include_r = if include_rows == array_rows { r } else { 0 };
-            let mut include = false;
-            for c in 0..include_cols {
+        let (array_ar, _) = array_view.active_dims();
+        let (include_ar, include_ac) = include_view.active_dims();
+        let active_rows = if include_rows == 1 {
+            array_ar
+        } else {
+            array_ar.max(include_ar).min(array_rows)
+        };
+
+        let row_matches_include = |include_r: usize| -> bool {
+            let check_cols = include_ac.min(include_cols);
+            for c in 0..check_cols {
                 if include_view.get_cell(include_r, c).is_truthy() {
-                    include = true;
-                    break;
+                    return true;
                 }
             }
+            if check_cols < include_cols {
+                let tail_cell = if include_r < include_ar {
+                    include_view.right_tail_cell(include_r)
+                } else {
+                    include_view.corner_tail_cell()
+                };
+                if tail_cell.is_truthy() {
+                    return true;
+                }
+            }
+            false
+        };
 
-            if include {
+        let mut poll = super::super::utils::WorkPoll::new(_ctx.cancellation_token());
+        let mut text_meter = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
+        let mut result: Vec<Vec<LiteralValue>> = Vec::new();
+        for r in 0..active_rows {
+            poll.advance(array_cols as u64 + include_ac.min(include_cols) as u64 + 1)?;
+            let include_r = if include_rows == array_rows { r } else { 0 };
+            if row_matches_include(include_r) {
                 let mut row_out: Vec<LiteralValue> = Vec::with_capacity(array_cols);
                 for c in 0..array_cols {
-                    row_out.push(array_view.get_cell(r, c));
+                    let cell = array_view.get_cell(r, c);
+                    if let Err(err) = text_meter.charge(&cell) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(err)));
+                    }
+                    row_out.push(cell);
                 }
                 result.push(row_out);
+            }
+        }
+
+        let tail_rows = array_rows - active_rows;
+        if tail_rows > 0 {
+            let tail_matches = if include_rows == 1 {
+                row_matches_include(0)
+            } else {
+                let mut matched = false;
+                let check_cols = include_ac.min(include_cols);
+                for c in 0..check_cols {
+                    if include_view.bottom_tail_cell(c).is_truthy() {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched
+                    && check_cols < include_cols
+                    && include_view.corner_tail_cell().is_truthy()
+                {
+                    matched = true;
+                }
+                matched
+            };
+
+            if tail_matches {
+                poll.advance(array_cols as u64)?;
+                let (_, array_ac) = array_view.active_dims();
+                let mut bottom_tail = Vec::with_capacity(array_cols);
+                for c in 0..array_cols {
+                    let cell = if c < array_ac {
+                        array_view.bottom_tail_cell(c)
+                    } else {
+                        array_view.corner_tail_cell()
+                    };
+                    if let Err(err) = text_meter.charge(&cell) {
+                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(err)));
+                    }
+                    bottom_tail.push(cell);
+                }
+                let matched_core_rows = result.len();
+                let total_rows = matched_core_rows + tail_rows;
+                let mut ib = crate::arrow_store::IngestBuilder::new(
+                    "__tmp",
+                    array_cols,
+                    32 * 1024,
+                    _ctx.date_system(),
+                );
+                for row in result {
+                    ib.append_row(&row).expect("append_row for FILTER");
+                }
+                let core_sheet = std::sync::Arc::new(ib.finish());
+                return Ok(crate::traits::CalcValue::Range(
+                    crate::engine::range_view::RangeView::from_core_and_tail(
+                        total_rows,
+                        array_cols,
+                        matched_core_rows,
+                        array_cols,
+                        core_sheet,
+                        Vec::new(),
+                        bottom_tail,
+                        LiteralValue::Empty,
+                        _ctx.cancellation_token(),
+                        _ctx.materialized_array_cells(),
+                    )
+                    // The matched tail is still stored once: keep the budget
+                    // a dense copy of it is charged against.
+                    .with_tail_text_budget(array_view.tail_text_budget()),
+                ));
             }
         }
 
@@ -2779,8 +3451,8 @@ impl Function for UniqueFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 ArgSchema {
                     kinds: smallvec::smallvec![ArgKind::Range],
@@ -2826,6 +3498,9 @@ impl Function for UniqueFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let (rows, cols) = view.dims();
+        if let Some(e) = view.materialization_error() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         if rows == 0 || cols == 0 {
             return Ok(crate::traits::CalcValue::Range(
                 crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
@@ -2844,48 +3519,69 @@ impl Function for UniqueFn {
         };
 
         if by_col {
-            let entries = (0..cols).map(|c| (0..rows).map(|r| view.get_cell(r, c)).collect());
-            let out = unique_entries(entries, exactly_once);
+            #[derive(Hash, Eq, PartialEq)]
+            struct ColKey(Vec<LiteralValue>);
+
+            // The input materialization check above bounds both the keys and
+            // the output (which cannot have more columns than the input).
+            // Keep first-occurrence indices instead of a second copy of keys.
+            let mut counts: HashMap<ColKey, (usize, usize)> = HashMap::new();
+            for c in 0..cols {
+                let mut col_vals: Vec<LiteralValue> = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    col_vals.push(view.get_cell(r, c));
+                }
+                let entry = counts.entry(ColKey(col_vals)).or_insert((0, c));
+                entry.0 += 1;
+            }
+
+            // Consume the map so full-column keys are freed before output
+            // allocation. Sorting indices restores first-occurrence order.
+            let mut selected: Vec<usize> = counts
+                .into_values()
+                .filter_map(|(count, first)| (!exactly_once || count == 1).then_some(first))
+                .collect();
+            selected.sort_unstable();
+            if selected.is_empty() {
+                return Ok(collapse_if_scalar(vec![], _ctx.date_system()));
+            }
+
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut row = Vec::with_capacity(selected.len());
+                for &c in &selected {
+                    row.push(view.get_cell(r, c));
+                }
+                out.push(row);
+            }
             return Ok(collapse_if_scalar(out, _ctx.date_system()));
         }
 
-        let entries = (0..rows).map(|r| (0..cols).map(|c| view.get_cell(r, c)).collect());
-        let out = unique_entries(entries, exactly_once);
+        #[derive(Hash, Eq, PartialEq, Clone)]
+        struct RowKey(Vec<LiteralValue>);
+
+        let mut order: Vec<RowKey> = Vec::new();
+        let mut counts: HashMap<RowKey, usize> = HashMap::new();
+        for r in 0..rows {
+            let mut row_vals: Vec<LiteralValue> = Vec::with_capacity(cols);
+            for c in 0..cols {
+                row_vals.push(view.get_cell(r, c));
+            }
+            let key = RowKey(row_vals);
+            if !counts.contains_key(&key) {
+                order.push(key.clone());
+            }
+            *counts.entry(key).or_insert(0) += 1;
+        }
+
+        let mut out: Vec<Vec<LiteralValue>> = Vec::new();
+        for k in order {
+            if !exactly_once || counts.get(&k) == Some(&1) {
+                out.push(k.0);
+            }
+        }
         Ok(collapse_if_scalar(out, _ctx.date_system()))
     }
-}
-
-/// Distinct rows (or columns) in first-occurrence order, as Excel's UNIQUE
-/// returns them. Text compares case-insensitively, as in Excel: "Alpha" and
-/// "alpha" are one entry, and the first spelling seen is the one returned.
-/// Entries are consumed one at a time, so only distinct entries are retained.
-fn unique_entries(
-    entries: impl IntoIterator<Item = Vec<LiteralValue>>,
-    exactly_once: bool,
-) -> Vec<Vec<LiteralValue>> {
-    fn fold(v: &LiteralValue) -> LiteralValue {
-        match v {
-            LiteralValue::Text(s) => LiteralValue::Text(s.to_lowercase()),
-            other => other.clone(),
-        }
-    }
-
-    let mut order: Vec<(Vec<LiteralValue>, Vec<LiteralValue>)> = Vec::new();
-    let mut counts: HashMap<Vec<LiteralValue>, usize> = HashMap::new();
-    for entry in entries {
-        let key: Vec<LiteralValue> = entry.iter().map(fold).collect();
-        let count = counts.entry(key.clone()).or_insert(0);
-        if *count == 0 {
-            order.push((key, entry));
-        }
-        *count += 1;
-    }
-
-    order
-        .into_iter()
-        .filter(|(key, _)| !exactly_once || counts.get(key) == Some(&1))
-        .map(|(_, entry)| entry)
-        .collect()
 }
 
 /* ───────────────────────── SEQUENCE() ───────────────────────── */
@@ -2948,8 +3644,8 @@ impl Function for SequenceFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // rows
                 ArgSchema {
@@ -3002,7 +3698,7 @@ impl Function for SequenceFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         // Extract numbers (allow float but coerce to i64 for dimensions)
         let num = |a: &ArgumentHandle| -> Result<f64, ExcelError> {
@@ -3016,19 +3712,21 @@ impl Function for SequenceFn {
         };
         let rows_f = num(&args[0])?;
         let rows = rows_f as i64;
-        let cols = if args.len() >= 2 {
-            num(&args[1])? as i64
-        } else {
-            1
+        let optional_num = |index: usize, default: f64| -> Result<f64, ExcelError> {
+            match args.get(index) {
+                Some(arg) if !arg.is_omitted() => num(arg),
+                _ => Ok(default),
+            }
         };
-        let start = if args.len() >= 3 { num(&args[2])? } else { 1.0 };
-        let step = if args.len() >= 4 { num(&args[3])? } else { 1.0 };
+        let cols = optional_num(1, 1.0)? as i64;
+        let start = optional_num(2, 1.0)?;
+        let step = optional_num(3, 1.0)?;
         if rows <= 0 || cols <= 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
-        if let Some(e) = generated_array_too_large(rows, cols) {
+        if let Some(e) = generated_array_too_large(rows, cols, ctx.materialized_array_cells()) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows as usize);
@@ -3047,7 +3745,7 @@ impl Function for SequenceFn {
             out.push(row_vec);
         }
 
-        Ok(collapse_if_scalar(out, _ctx.date_system()))
+        Ok(collapse_if_scalar(out, ctx.date_system()))
     }
 }
 
@@ -3119,8 +3817,8 @@ impl Function for TransposeFn {
         false
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![ArgSchema {
                 kinds: smallvec::smallvec![ArgKind::Range],
                 required: true,
@@ -3144,6 +3842,18 @@ impl Function for TransposeFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let (rows, cols) = view.dims();
+        if let Some(e) = view.materialization_error() {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
+        // The result is `cols x rows`, and a wide array is charged more than
+        // a tall one of the same cell count: check the shape being built.
+        if let Some(e) = crate::engine::resource_ledger::materialized_cells_exceed(
+            cols,
+            rows,
+            _ctx.materialized_array_cells(),
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         if rows == 0 || cols == 0 {
             return Ok(crate::traits::CalcValue::Range(
                 crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
@@ -3170,9 +3880,9 @@ pub struct TakeFn;
 ///
 /// # Remarks
 /// - Positive counts take from the start; negative counts take from the end.
-/// - `rows` is required; `columns` is optional.
+/// - Provide at least one row or column count.
 /// - Absolute counts larger than the source dimension return `#VALUE!`.
-/// - Empty selections return an empty spill.
+/// - Empty selections return `#CALC!`.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -3231,8 +3941,8 @@ impl Function for TakeFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 ArgSchema {
                     kinds: smallvec::smallvec![ArgKind::Range],
@@ -3279,9 +3989,7 @@ impl Function for TakeFn {
         };
         let (rows, cols) = view.dims();
         if rows == 0 || cols == 0 {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
         let height = rows as i64;
@@ -3294,14 +4002,18 @@ impl Function for TakeFn {
                 _ => 0,
             })
         };
-        let take_rows = num(&args[1])?;
-        let take_cols = if args.len() >= 3 {
-            Some(num(&args[2])?)
+        let take_rows = if args[1].is_omitted() {
+            height
         } else {
-            None
+            num(&args[1])?
         };
+        let take_cols = args
+            .get(2)
+            .filter(|arg| !arg.is_omitted())
+            .map(num)
+            .transpose()?;
 
-        if take_rows.abs() > height {
+        if take_rows.unsigned_abs() > height.unsigned_abs() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
@@ -3314,7 +4026,7 @@ impl Function for TakeFn {
         };
 
         let (col_start, col_end) = if let Some(tc) = take_cols {
-            if tc.abs() > width {
+            if tc.unsigned_abs() > width.unsigned_abs() {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Value),
                 )));
@@ -3329,11 +4041,17 @@ impl Function for TakeFn {
         };
 
         if row_start >= row_end || col_start >= col_end {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
+        if let Some(e) = view.window_materialization_error(
+            row_start,
+            col_start,
+            row_end - row_start,
+            col_end - col_start,
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
         for r in row_start..row_end {
             let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
@@ -3358,7 +4076,7 @@ pub struct DropFn;
 /// # Remarks
 /// - Positive counts drop from the start; negative counts drop from the end.
 /// - `rows` is required; `columns` is optional.
-/// - Dropping all rows or columns yields an empty spill.
+/// - Dropping all rows or columns returns `#CALC!`.
 /// - Invalid source references propagate errors.
 ///
 /// # Examples
@@ -3391,7 +4109,7 @@ pub struct DropFn;
 ///   - q: "What does a negative drop count mean?"
 ///     a: "Negative counts drop from the end, so DROP(array,0,-1) removes the last column and keeps the leading columns."
 ///   - q: "What if DROP removes every row or column?"
-///     a: "The result is an empty spill rather than an error when all rows or all columns are removed."
+///     a: "DROP returns #CALC! when no rows or columns remain."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: DROP
@@ -3415,8 +4133,8 @@ impl Function for DropFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 ArgSchema {
                     kinds: smallvec::smallvec![ArgKind::Range],
@@ -3463,9 +4181,7 @@ impl Function for DropFn {
         };
         let (rows, cols) = view.dims();
         if rows == 0 || cols == 0 {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
         let height = rows as i64;
@@ -3486,14 +4202,14 @@ impl Function for DropFn {
         };
 
         let (row_start, row_end) = if drop_rows >= 0 {
-            ((drop_rows as usize).min(height as usize), height as usize)
+            (drop_rows.min(height) as usize, height as usize)
         } else {
             (0usize, (height + drop_rows).max(0) as usize)
         };
 
         let (col_start, col_end) = if let Some(dc) = drop_cols {
             if dc >= 0 {
-                ((dc as usize).min(width as usize), width as usize)
+                (dc.min(width) as usize, width as usize)
             } else {
                 (0usize, (width + dc).max(0) as usize)
             }
@@ -3502,11 +4218,17 @@ impl Function for DropFn {
         };
 
         if row_start >= row_end || col_start >= col_end {
-            return Ok(crate::traits::CalcValue::Range(
-                crate::engine::range_view::RangeView::from_owned_rows(vec![], _ctx.date_system()),
-            ));
+            return Err(ExcelError::new(ExcelErrorKind::Calc));
         }
 
+        if let Some(e) = view.window_materialization_error(
+            row_start,
+            col_start,
+            row_end - row_start,
+            col_end - col_start,
+        ) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        }
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
         for r in row_start..row_end {
             let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
@@ -3625,6 +4347,53 @@ mod tests {
             .unwrap()
             .into_literal();
         assert_eq!(v_nf, LiteralValue::Text("NF".into()));
+    }
+
+    #[test]
+    fn xlookup_declared_length_mismatch_is_value_on_the_ast_path() {
+        let wb = TestWorkbook::new()
+            .with_function(Arc::new(XLookupFn))
+            .with_cell_a1("Sheet1", "A1", LiteralValue::Int(1))
+            .with_cell_a1("Sheet1", "A2", LiteralValue::Int(2))
+            .with_cell_a1("Sheet1", "B1", LiteralValue::Int(10))
+            .with_cell_a1("Sheet1", "B2", LiteralValue::Int(20));
+        let ctx = wb.interpreter();
+        let f = ctx.context.get_function("", "XLOOKUP").unwrap();
+        let key = lit(LiteralValue::Int(2));
+        let not_found = lit(LiteralValue::Text("nf".into()));
+        // B3 is blank: the declared length still differs. (Whole-column
+        // references need an engine; see engine::tests::xlookup_declared_length.)
+        let cases = [(range("A1:A2", 1, 1, 2, 1), range("B1:B3", 1, 2, 3, 2))];
+        for (lookup, ret) in &cases {
+            let args = vec![
+                ArgumentHandle::new(&key, &ctx),
+                ArgumentHandle::new(lookup, &ctx),
+                ArgumentHandle::new(ret, &ctx),
+                ArgumentHandle::new(&not_found, &ctx),
+            ];
+            match f
+                .dispatch(&args, &ctx.function_context(None))
+                .unwrap()
+                .into_literal()
+            {
+                LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Value),
+                other => panic!("expected #VALUE!, got {other:?}"),
+            }
+        }
+        // Equal declared lengths still search.
+        let lookup = range("A1:A2", 1, 1, 2, 1);
+        let ret = range("B1:B2", 1, 2, 2, 2);
+        let args = vec![
+            ArgumentHandle::new(&key, &ctx),
+            ArgumentHandle::new(&lookup, &ctx),
+            ArgumentHandle::new(&ret, &ctx),
+        ];
+        assert_eq!(
+            f.dispatch(&args, &ctx.function_context(None))
+                .unwrap()
+                .into_literal(),
+            LiteralValue::Number(20.0)
+        );
     }
 
     #[test]
@@ -4190,98 +4959,59 @@ mod tests {
     }
 
     #[test]
-    fn unique_ignores_letter_case_like_excel() {
-        let wb = TestWorkbook::new().with_function(Arc::new(UniqueFn));
-        let wb = wb
-            .with_cell_a1("Sheet1", "A1", LiteralValue::Text("Alpha".into()))
-            .with_cell_a1("Sheet1", "A2", LiteralValue::Text("alpha".into()))
-            .with_cell_a1("Sheet1", "A3", LiteralValue::Text("ALPHA".into()))
-            .with_cell_a1("Sheet1", "A4", LiteralValue::Text("Beta".into()))
-            .with_cell_a1("Sheet1", "A5", LiteralValue::Text("Gamma".into()))
-            .with_cell_a1("Sheet1", "A6", LiteralValue::Text("gAMMA".into()))
-            .with_cell_a1("Sheet1", "A7", LiteralValue::Text("Émile".into()))
-            .with_cell_a1("Sheet1", "A8", LiteralValue::Text("émile".into()));
-        let ctx = wb.interpreter();
-        let range = range("A1:A8", 1, 1, 8, 1);
-        let f = ctx.context.get_function("", "UNIQUE").unwrap();
-
-        let args = vec![ArgumentHandle::new(&range, &ctx)];
-        let v = f
-            .dispatch(&args, &ctx.function_context(None))
-            .unwrap()
-            .into_literal();
-        let text = |s: &str| vec![LiteralValue::Text(s.into())];
-        match v {
-            LiteralValue::Array(a) => assert_eq!(
-                a,
-                vec![text("Alpha"), text("Beta"), text("Gamma"), text("Émile")],
-                "first spelling of each case-insensitive value, in order"
-            ),
-            other => panic!("expected array got {other:?}"),
-        }
-
-        // exactly_once counts case variants as repeats of one value.
-        let by_col = lit(LiteralValue::Boolean(false));
-        let once = lit(LiteralValue::Boolean(true));
-        let args = vec![
-            ArgumentHandle::new(&range, &ctx),
-            ArgumentHandle::new(&by_col, &ctx),
-            ArgumentHandle::new(&once, &ctx),
-        ];
-        let v = f
-            .dispatch(&args, &ctx.function_context(None))
-            .unwrap()
-            .into_literal();
-        assert_eq!(v, LiteralValue::Text("Beta".into()));
-    }
-
-    #[test]
-    fn unique_by_col_ignores_letter_case() {
-        let wb = TestWorkbook::new().with_function(Arc::new(UniqueFn));
-        let wb = wb
-            .with_cell_a1("Sheet1", "A1", LiteralValue::Text("North".into()))
-            .with_cell_a1("Sheet1", "B1", LiteralValue::Text("NORTH".into()))
-            .with_cell_a1("Sheet1", "C1", LiteralValue::Text("South".into()));
-        let ctx = wb.interpreter();
-        let range = range("A1:C1", 1, 1, 1, 3);
-        let f = ctx.context.get_function("", "UNIQUE").unwrap();
-        let by_col = lit(LiteralValue::Boolean(true));
-        let args = vec![
-            ArgumentHandle::new(&range, &ctx),
-            ArgumentHandle::new(&by_col, &ctx),
-        ];
-        let v = f
-            .dispatch(&args, &ctx.function_context(None))
-            .unwrap()
-            .into_literal();
-        // Only which columns survive is asserted here; by_col results are
-        // emitted one column per output row, which predates this test.
-        let kept: Vec<LiteralValue> = match v {
-            LiteralValue::Array(a) => a.into_iter().flatten().collect(),
-            other => panic!("expected array got {other:?}"),
-        };
-        assert_eq!(
-            kept,
-            vec![
-                LiteralValue::Text("North".into()),
-                LiteralValue::Text("South".into())
-            ]
-        );
-    }
-
-    #[test]
     fn generated_array_guard_boundaries() {
         // Exactly at the total-cells cap: allowed (4096 * 4096 == 2^24).
-        assert!(generated_array_too_large(4096, 4096).is_none());
+        assert!(
+            generated_array_too_large(
+                4096,
+                4096,
+                crate::builtins::utils::GENERATED_ARRAY_MAX_CELLS
+            )
+            .is_none()
+        );
         // One past the cap: #NUM!.
-        assert!(generated_array_too_large(4096, 4097).is_some());
+        assert!(
+            generated_array_too_large(
+                4096,
+                4097,
+                crate::builtins::utils::GENERATED_ARRAY_MAX_CELLS
+            )
+            .is_some()
+        );
         // Per-dimension Excel sheet limits.
-        assert!(generated_array_too_large(1_048_576, 1).is_none());
-        assert!(generated_array_too_large(1_048_577, 1).is_some());
-        assert!(generated_array_too_large(1, 16_384).is_none());
-        assert!(generated_array_too_large(1, 16_385).is_some());
+        assert!(
+            generated_array_too_large(
+                1_048_576,
+                1,
+                crate::builtins::utils::GENERATED_ARRAY_MAX_CELLS
+            )
+            .is_none()
+        );
+        assert!(
+            generated_array_too_large(
+                1_048_577,
+                1,
+                crate::builtins::utils::GENERATED_ARRAY_MAX_CELLS
+            )
+            .is_some()
+        );
+        assert!(
+            generated_array_too_large(1, 16_384, crate::builtins::utils::GENERATED_ARRAY_MAX_CELLS)
+                .is_none()
+        );
+        assert!(
+            generated_array_too_large(1, 16_385, crate::builtins::utils::GENERATED_ARRAY_MAX_CELLS)
+                .is_some()
+        );
         // checked_mul overflow path fails closed.
-        assert!(generated_array_too_large(i64::MAX, i64::MAX).is_some());
+        assert!(
+            generated_array_too_large(
+                i64::MAX,
+                i64::MAX,
+                crate::builtins::utils::GENERATED_ARRAY_MAX_CELLS
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -4436,6 +5166,56 @@ mod tests {
                 assert_eq!(a[0][0], LiteralValue::Number(5.0));
             }
             other => panic!("expected array got {other:?}"),
+        }
+    }
+
+    fn eval_sequence_formula(formula: &str, wb: TestWorkbook) -> LiteralValue {
+        let wb = wb.with_function(Arc::new(SequenceFn));
+        let ctx = wb.interpreter();
+        match ctx.evaluate_ast(&formualizer_parse::parser::parse(formula).unwrap()) {
+            Ok(value) => value.into_literal(),
+            Err(error) => LiteralValue::Error(error),
+        }
+    }
+
+    #[test]
+    fn sequence_omitted_optional_arguments_use_documented_defaults() {
+        // https://support.microsoft.com/en-us/office/sequence-function-57467a98-57e0-4817-9f14-2eb78519ca90
+        // documents columns, start and step as optional with a default of 1.
+        let cases = [
+            ("=SEQUENCE(3,,2)", vec![vec![2.0], vec![3.0], vec![4.0]]),
+            ("=SEQUENCE(3,1,,2)", vec![vec![1.0], vec![3.0], vec![5.0]]),
+            ("=SEQUENCE(3,1,2,)", vec![vec![2.0], vec![3.0], vec![4.0]]),
+            ("=SEQUENCE(3,,,2)", vec![vec![1.0], vec![3.0], vec![5.0]]),
+        ];
+
+        for (formula, expected) in cases {
+            let expected = expected
+                .into_iter()
+                .map(|row| row.into_iter().map(LiteralValue::Number).collect())
+                .collect();
+            assert_eq!(
+                eval_sequence_formula(formula, TestWorkbook::new()),
+                LiteralValue::Array(expected),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_explicit_values_do_not_use_omission_defaults() {
+        assert_eq!(
+            eval_sequence_formula("=SEQUENCE(3,1,0,0)", TestWorkbook::new()),
+            LiteralValue::Array(vec![
+                vec![LiteralValue::Number(0.0)],
+                vec![LiteralValue::Number(0.0)],
+                vec![LiteralValue::Number(0.0)],
+            ])
+        );
+
+        match eval_sequence_formula("=SEQUENCE(3,1,1,1/0)", TestWorkbook::new()) {
+            LiteralValue::Error(error) => assert_eq!(error.kind, ExcelErrorKind::Div),
+            other => panic!("expected #DIV/0!, got {other:?}"),
         }
     }
 

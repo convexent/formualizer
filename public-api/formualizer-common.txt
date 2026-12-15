@@ -351,6 +351,9 @@ impl core::marker::StructuralPartialEq for formualizer_common::ExcelDateParts
 pub fn formualizer_common::date_serial::date_to_serial_for(formualizer_common::DateSystem, &chrono::naive::date::NaiveDate) -> f64
 pub fn formualizer_common::date_serial::datetime_to_serial(&chrono::naive::datetime::NaiveDateTime) -> f64
 pub fn formualizer_common::date_serial::datetime_to_serial_for(formualizer_common::DateSystem, &chrono::naive::datetime::NaiveDateTime) -> f64
+pub fn formualizer_common::date_serial::days_fraction_to_duration(f64) -> core::option::Option<chrono::Duration>
+pub fn formualizer_common::date_serial::duration_to_days_fraction(&chrono::Duration) -> f64
+pub fn formualizer_common::date_serial::fraction_to_time(f64) -> core::option::Option<chrono::naive::time::NaiveTime>
 pub fn formualizer_common::date_serial::max_excel_serial_for(formualizer_common::DateSystem) -> f64
 pub fn formualizer_common::date_serial::parse_excel_date_text(&str) -> core::option::Option<chrono::naive::date::NaiveDate>
 pub fn formualizer_common::date_serial::parse_excel_datetime_text(&str) -> core::option::Option<chrono::naive::datetime::NaiveDateTime>
@@ -360,15 +363,21 @@ pub fn formualizer_common::date_serial::serial_to_datetime(f64) -> chrono::naive
 pub fn formualizer_common::date_serial::time_to_fraction(&chrono::naive::time::NaiveTime) -> f64
 pub fn formualizer_common::date_serial::try_serial_to_date_for(formualizer_common::DateSystem, f64) -> core::result::Result<chrono::naive::date::NaiveDate, formualizer_common::ExcelError>
 pub fn formualizer_common::date_serial::try_serial_to_datetime_for(formualizer_common::DateSystem, f64) -> core::result::Result<chrono::naive::datetime::NaiveDateTime, formualizer_common::ExcelError>
+pub fn formualizer_common::date_serial::try_serial_to_datetime_subsec_for(formualizer_common::DateSystem, f64) -> core::result::Result<chrono::naive::datetime::NaiveDateTime, formualizer_common::ExcelError>
 pub fn formualizer_common::date_serial::try_serial_to_display_date_parts_for(formualizer_common::DateSystem, f64) -> core::result::Result<formualizer_common::ExcelDateParts, formualizer_common::ExcelError>
 pub fn formualizer_common::date_serial::validate_excel_serial(formualizer_common::DateSystem, f64) -> core::result::Result<(), formualizer_common::ExcelError>
 pub mod formualizer_common::error
 #[non_exhaustive] pub enum formualizer_common::error::ExcelErrorExtra
+pub formualizer_common::error::ExcelErrorExtra::EnginePoisoned
+pub formualizer_common::error::ExcelErrorExtra::FunctionPanicked
+pub formualizer_common::error::ExcelErrorExtra::FunctionPanicked::function: alloc::string::String
+pub formualizer_common::error::ExcelErrorExtra::FunctionPanicked::message: core::option::Option<alloc::string::String>
 pub formualizer_common::error::ExcelErrorExtra::None
 pub formualizer_common::error::ExcelErrorExtra::PlanStale
 pub formualizer_common::error::ExcelErrorExtra::PlanStale::reason: formualizer_common::PlanStaleReason
 pub formualizer_common::error::ExcelErrorExtra::PreparationStale
 pub formualizer_common::error::ExcelErrorExtra::PreparationStale::reason: formualizer_common::PreparationStaleReason
+pub formualizer_common::error::ExcelErrorExtra::RecalcJobActive
 pub formualizer_common::error::ExcelErrorExtra::Resource
 pub formualizer_common::error::ExcelErrorExtra::Resource::detail: alloc::boxed::Box<formualizer_common::ResourceExhaustionDetail>
 pub formualizer_common::error::ExcelErrorExtra::Spill
@@ -483,9 +492,12 @@ pub fn formualizer_common::PreparationStaleReason::deserialize<__D>(__D) -> core
 pub formualizer_common::error::ResourceExhaustionReason::Admission
 pub formualizer_common::error::ResourceExhaustionReason::ArithmeticOverflow
 pub formualizer_common::error::ResourceExhaustionReason::Deadline
+pub formualizer_common::error::ResourceExhaustionReason::DependencyClosureOutputItems
 pub formualizer_common::error::ResourceExhaustionReason::GraphEdges
 pub formualizer_common::error::ResourceExhaustionReason::GraphVertices
 pub formualizer_common::error::ResourceExhaustionReason::MaterializationCells
+pub formualizer_common::error::ResourceExhaustionReason::OperationEvidenceRoots
+pub formualizer_common::error::ResourceExhaustionReason::OperationEvidenceTextBytes
 pub formualizer_common::error::ResourceExhaustionReason::RetainedMemory
 pub formualizer_common::error::ResourceExhaustionReason::ScratchMemory
 pub formualizer_common::error::ResourceExhaustionReason::WorkUnits
@@ -529,12 +541,13 @@ pub fn formualizer_common::ErrorContext::serialize<__S>(&self, __S) -> core::res
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_common::ErrorContext
 pub fn formualizer_common::ErrorContext::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct formualizer_common::error::ExcelError
-pub formualizer_common::error::ExcelError::context: core::option::Option<formualizer_common::ErrorContext>
-pub formualizer_common::error::ExcelError::extra: formualizer_common::ExcelErrorExtra
 pub formualizer_common::error::ExcelError::kind: formualizer_common::ExcelErrorKind
-pub formualizer_common::error::ExcelError::message: core::option::Option<alloc::string::String>
 impl formualizer_common::ExcelError
+pub fn formualizer_common::ExcelError::context(&self) -> core::option::Option<&formualizer_common::ErrorContext>
+pub fn formualizer_common::ExcelError::extra(&self) -> &formualizer_common::ExcelErrorExtra
 pub fn formualizer_common::ExcelError::from_error_string(&str) -> Self
+pub fn formualizer_common::ExcelError::from_function_panic(&str, &(dyn core::any::Any + core::marker::Send)) -> Self
+pub fn formualizer_common::ExcelError::message(&self) -> core::option::Option<&str>
 pub fn formualizer_common::ExcelError::new(formualizer_common::ExcelErrorKind) -> Self
 pub fn formualizer_common::ExcelError::new_circ() -> Self
 pub fn formualizer_common::ExcelError::new_div() -> Self
@@ -543,6 +556,9 @@ pub fn formualizer_common::ExcelError::new_name() -> Self
 pub fn formualizer_common::ExcelError::new_num() -> Self
 pub fn formualizer_common::ExcelError::new_ref() -> Self
 pub fn formualizer_common::ExcelError::new_value() -> Self
+pub fn formualizer_common::ExcelError::set_context(&mut self, core::option::Option<formualizer_common::ErrorContext>)
+pub fn formualizer_common::ExcelError::set_extra(&mut self, formualizer_common::ExcelErrorExtra)
+pub fn formualizer_common::ExcelError::set_message(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_common::ExcelError::with_extra(self, formualizer_common::ExcelErrorExtra) -> Self
 pub fn formualizer_common::ExcelError::with_location(self, u32, u32) -> Self
 pub fn formualizer_common::ExcelError::with_message<S: core::convert::Into<alloc::string::String>>(self, S) -> Self
@@ -568,12 +584,12 @@ pub fn formualizer_common::ExcelError::fmt(&self, &mut core::fmt::Formatter<'_>)
 impl core::fmt::Display for formualizer_common::ExcelError
 pub fn formualizer_common::ExcelError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::hash::Hash for formualizer_common::ExcelError
-pub fn formualizer_common::ExcelError::hash<__H: core::hash::Hasher>(&self, &mut __H)
+pub fn formualizer_common::ExcelError::hash<H: core::hash::Hasher>(&self, &mut H)
 impl core::marker::StructuralPartialEq for formualizer_common::ExcelError
 impl serde_core::ser::Serialize for formualizer_common::ExcelError
-pub fn formualizer_common::ExcelError::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub fn formualizer_common::ExcelError::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_common::ExcelError
-pub fn formualizer_common::ExcelError::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub fn formualizer_common::ExcelError::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 pub struct formualizer_common::error::ResourceExhaustionDetail
 pub formualizer_common::error::ResourceExhaustionDetail::limit: u64
 pub formualizer_common::error::ResourceExhaustionDetail::observed: u64
@@ -792,6 +808,7 @@ impl formualizer_common::LiteralValue
 pub fn formualizer_common::LiteralValue::as_serial_number(&self) -> core::option::Option<f64>
 pub fn formualizer_common::LiteralValue::as_serial_number_for(&self, formualizer_common::DateSystem) -> core::option::Option<f64>
 pub fn formualizer_common::LiteralValue::coerce_to_single_value(&self) -> core::result::Result<formualizer_common::LiteralValue, formualizer_common::ValueError>
+pub fn formualizer_common::LiteralValue::finite_or_num_error(self) -> Self
 pub fn formualizer_common::LiteralValue::from_serial_number(f64) -> Self
 pub fn formualizer_common::LiteralValue::is_truthy(&self) -> bool
 pub fn formualizer_common::LiteralValue::try_from_serial_number(f64) -> core::result::Result<Self, formualizer_common::ExcelError>
@@ -919,11 +936,16 @@ pub fn formualizer_common::DateSystem::hash<__H: core::hash::Hasher>(&self, &mut
 impl core::marker::Copy for formualizer_common::DateSystem
 impl core::marker::StructuralPartialEq for formualizer_common::DateSystem
 #[non_exhaustive] pub enum formualizer_common::ExcelErrorExtra
+pub formualizer_common::ExcelErrorExtra::EnginePoisoned
+pub formualizer_common::ExcelErrorExtra::FunctionPanicked
+pub formualizer_common::ExcelErrorExtra::FunctionPanicked::function: alloc::string::String
+pub formualizer_common::ExcelErrorExtra::FunctionPanicked::message: core::option::Option<alloc::string::String>
 pub formualizer_common::ExcelErrorExtra::None
 pub formualizer_common::ExcelErrorExtra::PlanStale
 pub formualizer_common::ExcelErrorExtra::PlanStale::reason: formualizer_common::PlanStaleReason
 pub formualizer_common::ExcelErrorExtra::PreparationStale
 pub formualizer_common::ExcelErrorExtra::PreparationStale::reason: formualizer_common::PreparationStaleReason
+pub formualizer_common::ExcelErrorExtra::RecalcJobActive
 pub formualizer_common::ExcelErrorExtra::Resource
 pub formualizer_common::ExcelErrorExtra::Resource::detail: alloc::boxed::Box<formualizer_common::ResourceExhaustionDetail>
 pub formualizer_common::ExcelErrorExtra::Spill
@@ -1025,6 +1047,7 @@ impl formualizer_common::LiteralValue
 pub fn formualizer_common::LiteralValue::as_serial_number(&self) -> core::option::Option<f64>
 pub fn formualizer_common::LiteralValue::as_serial_number_for(&self, formualizer_common::DateSystem) -> core::option::Option<f64>
 pub fn formualizer_common::LiteralValue::coerce_to_single_value(&self) -> core::result::Result<formualizer_common::LiteralValue, formualizer_common::ValueError>
+pub fn formualizer_common::LiteralValue::finite_or_num_error(self) -> Self
 pub fn formualizer_common::LiteralValue::from_serial_number(f64) -> Self
 pub fn formualizer_common::LiteralValue::is_truthy(&self) -> bool
 pub fn formualizer_common::LiteralValue::try_from_serial_number(f64) -> core::result::Result<Self, formualizer_common::ExcelError>
@@ -1102,9 +1125,12 @@ pub fn formualizer_common::PreparationStaleReason::deserialize<__D>(__D) -> core
 pub formualizer_common::ResourceExhaustionReason::Admission
 pub formualizer_common::ResourceExhaustionReason::ArithmeticOverflow
 pub formualizer_common::ResourceExhaustionReason::Deadline
+pub formualizer_common::ResourceExhaustionReason::DependencyClosureOutputItems
 pub formualizer_common::ResourceExhaustionReason::GraphEdges
 pub formualizer_common::ResourceExhaustionReason::GraphVertices
 pub formualizer_common::ResourceExhaustionReason::MaterializationCells
+pub formualizer_common::ResourceExhaustionReason::OperationEvidenceRoots
+pub formualizer_common::ResourceExhaustionReason::OperationEvidenceTextBytes
 pub formualizer_common::ResourceExhaustionReason::RetainedMemory
 pub formualizer_common::ResourceExhaustionReason::ScratchMemory
 pub formualizer_common::ResourceExhaustionReason::WorkUnits
@@ -1357,12 +1383,13 @@ pub fn formualizer_common::ExcelDateParts::fmt(&self, &mut core::fmt::Formatter<
 impl core::marker::Copy for formualizer_common::ExcelDateParts
 impl core::marker::StructuralPartialEq for formualizer_common::ExcelDateParts
 pub struct formualizer_common::ExcelError
-pub formualizer_common::ExcelError::context: core::option::Option<formualizer_common::ErrorContext>
-pub formualizer_common::ExcelError::extra: formualizer_common::ExcelErrorExtra
 pub formualizer_common::ExcelError::kind: formualizer_common::ExcelErrorKind
-pub formualizer_common::ExcelError::message: core::option::Option<alloc::string::String>
 impl formualizer_common::ExcelError
+pub fn formualizer_common::ExcelError::context(&self) -> core::option::Option<&formualizer_common::ErrorContext>
+pub fn formualizer_common::ExcelError::extra(&self) -> &formualizer_common::ExcelErrorExtra
 pub fn formualizer_common::ExcelError::from_error_string(&str) -> Self
+pub fn formualizer_common::ExcelError::from_function_panic(&str, &(dyn core::any::Any + core::marker::Send)) -> Self
+pub fn formualizer_common::ExcelError::message(&self) -> core::option::Option<&str>
 pub fn formualizer_common::ExcelError::new(formualizer_common::ExcelErrorKind) -> Self
 pub fn formualizer_common::ExcelError::new_circ() -> Self
 pub fn formualizer_common::ExcelError::new_div() -> Self
@@ -1371,6 +1398,9 @@ pub fn formualizer_common::ExcelError::new_name() -> Self
 pub fn formualizer_common::ExcelError::new_num() -> Self
 pub fn formualizer_common::ExcelError::new_ref() -> Self
 pub fn formualizer_common::ExcelError::new_value() -> Self
+pub fn formualizer_common::ExcelError::set_context(&mut self, core::option::Option<formualizer_common::ErrorContext>)
+pub fn formualizer_common::ExcelError::set_extra(&mut self, formualizer_common::ExcelErrorExtra)
+pub fn formualizer_common::ExcelError::set_message(&mut self, core::option::Option<alloc::string::String>)
 pub fn formualizer_common::ExcelError::with_extra(self, formualizer_common::ExcelErrorExtra) -> Self
 pub fn formualizer_common::ExcelError::with_location(self, u32, u32) -> Self
 pub fn formualizer_common::ExcelError::with_message<S: core::convert::Into<alloc::string::String>>(self, S) -> Self
@@ -1396,12 +1426,12 @@ pub fn formualizer_common::ExcelError::fmt(&self, &mut core::fmt::Formatter<'_>)
 impl core::fmt::Display for formualizer_common::ExcelError
 pub fn formualizer_common::ExcelError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::hash::Hash for formualizer_common::ExcelError
-pub fn formualizer_common::ExcelError::hash<__H: core::hash::Hasher>(&self, &mut __H)
+pub fn formualizer_common::ExcelError::hash<H: core::hash::Hasher>(&self, &mut H)
 impl core::marker::StructuralPartialEq for formualizer_common::ExcelError
 impl serde_core::ser::Serialize for formualizer_common::ExcelError
-pub fn formualizer_common::ExcelError::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub fn formualizer_common::ExcelError::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for formualizer_common::ExcelError
-pub fn formualizer_common::ExcelError::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub fn formualizer_common::ExcelError::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 pub struct formualizer_common::NumberFormat
 impl formualizer_common::NumberFormat
 pub fn formualizer_common::NumberFormat::builtin(u16) -> core::option::Option<&'static formualizer_common::NumberFormat>
@@ -1624,7 +1654,10 @@ pub fn formualizer_common::date_to_serial_for(formualizer_common::DateSystem, &c
 pub fn formualizer_common::datetime_to_serial(&chrono::naive::datetime::NaiveDateTime) -> f64
 pub fn formualizer_common::datetime_to_serial(&chrono::naive::datetime::NaiveDateTime) -> f64
 pub fn formualizer_common::datetime_to_serial_for(formualizer_common::DateSystem, &chrono::naive::datetime::NaiveDateTime) -> f64
+pub fn formualizer_common::days_fraction_to_duration(f64) -> core::option::Option<chrono::Duration>
+pub fn formualizer_common::duration_to_days_fraction(&chrono::Duration) -> f64
 pub fn formualizer_common::format_a1_sheet_name(&str) -> alloc::borrow::Cow<'_, str>
+pub fn formualizer_common::fraction_to_time(f64) -> core::option::Option<chrono::naive::time::NaiveTime>
 pub fn formualizer_common::max_excel_serial_for(formualizer_common::DateSystem) -> f64
 pub fn formualizer_common::parse_a1_1based(&str) -> core::result::Result<(u32, u32, bool, bool), formualizer_common::A1ParseError>
 pub fn formualizer_common::parse_excel_date_text(&str) -> core::option::Option<chrono::naive::date::NaiveDate>
@@ -1636,6 +1669,7 @@ pub fn formualizer_common::serial_to_datetime(f64) -> chrono::naive::datetime::N
 pub fn formualizer_common::time_to_fraction(&chrono::naive::time::NaiveTime) -> f64
 pub fn formualizer_common::try_serial_to_date_for(formualizer_common::DateSystem, f64) -> core::result::Result<chrono::naive::date::NaiveDate, formualizer_common::ExcelError>
 pub fn formualizer_common::try_serial_to_datetime_for(formualizer_common::DateSystem, f64) -> core::result::Result<chrono::naive::datetime::NaiveDateTime, formualizer_common::ExcelError>
+pub fn formualizer_common::try_serial_to_datetime_subsec_for(formualizer_common::DateSystem, f64) -> core::result::Result<chrono::naive::datetime::NaiveDateTime, formualizer_common::ExcelError>
 pub fn formualizer_common::try_serial_to_display_date_parts_for(formualizer_common::DateSystem, f64) -> core::result::Result<formualizer_common::ExcelDateParts, formualizer_common::ExcelError>
 pub fn formualizer_common::validate_excel_serial(formualizer_common::DateSystem, f64) -> core::result::Result<(), formualizer_common::ExcelError>
 pub type formualizer_common::CoordHashMap<K, V> = std::collections::hash::map::HashMap<K, V, formualizer_common::CoordBuildHasher>

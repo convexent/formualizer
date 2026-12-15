@@ -22,13 +22,14 @@
 //! names, or tables; reversed ranges; and external, three-dimensional, or unsupported references.
 //! It is therefore vacuous for those references, while the phantom-edge direction remains covered.
 //!
-//! Two T2 findings remain pinned as `#[ignore]`d tests asserting the intended invariant and
+//! One T2 finding remains pinned as an `#[ignore]`d test asserting the intended invariant and
 //! failing on the live divergence: `AST_EDGE_UNDO_STRUCTURAL_ADJUSTMENT` (undo of a populated row
-//! insert leaves data shifted and the edge one row above the AST reference) and
-//! `AST_EDGE_UNDO_EMPTY_PLACEHOLDER` (undo and redo of a write to a referenced empty placeholder
-//! drop its edge).
+//! insert leaves data shifted and the edge one row above the AST reference).
 //!
-//! Two are fixed and now run as ordinary regression tests: `AST_EDGE_UNRELATED_DELETE_NAME`
+//! `AST_EDGE_UNDO_EMPTY_PLACEHOLDER` (issue #301 — undo and redo of a write to a referenced empty
+//! cell dropped its edge) is fixed and pinned behaviourally below.
+//!
+//! Two more are fixed and now run as ordinary regression tests: `AST_EDGE_UNRELATED_DELETE_NAME`
 //! (issue #302 — a default-sheet row or column delete dropped a cross-sheet workbook-name edge)
 //! and `AST_EDGE_INSERT_SHIFTS_NAME_VERTEX_ONTO_GRID` (issue #304 — a default-sheet insert
 //! shifted a name vertex onto an addressable cell, so later references to that address bound to
@@ -214,6 +215,24 @@ fn collect_ast_reference(
         SemanticReference::Table(table) => {
             if let Some(entry) = context.graph.resolve_table_entry(&table.name) {
                 context.shape.symbols.insert(entry.vertex);
+                if let Ok(crate::engine::graph::tables::ResolvedTableRange::Rect {
+                    sr0,
+                    sc0,
+                    er0,
+                    ec0,
+                    ..
+                }) = entry
+                    .resolve_specifier_range(table.specifier.as_ref(), Some(context.formula_cell))
+                {
+                    context.behavioral_cells.extend(
+                        [
+                            CellRef::new_absolute(entry.sheet_id(), sr0, sc0),
+                            CellRef::new_absolute(entry.sheet_id(), er0, ec0),
+                        ]
+                        .into_iter()
+                        .filter(|cell| *cell != context.formula_cell),
+                    );
+                }
             }
         }
         SemanticReference::ExternalSource(_)
@@ -291,6 +310,8 @@ fn graph_shape(graph: &DependencyGraph, formula: VertexId) -> DependencyShape {
             }
         }
     }
+    // Cells without a vertex (decision 27: references create none).
+    shape.cells.extend(graph.oracle_vertexless_cells(formula));
     if let Some(ranges) = graph.get_range_dependencies(formula) {
         shape.ranges.extend(
             ranges
@@ -397,16 +418,16 @@ struct CampaignStats {
 }
 
 fn random_sheet<'a>(rng: &mut SmallRng, sheets: &'a [String]) -> &'a str {
-    &sheets[rng.gen_range(0..sheets.len())]
+    &sheets[rng.random_range(0..sheets.len())]
 }
 
 fn random_formula(rng: &mut SmallRng, sheets: &[String], current_sheet: &str) -> String {
-    let row1 = rng.gen_range(1..=MAX_ROW);
-    let row2 = rng.gen_range(row1..=MAX_ROW);
-    let col1 = rng.gen_range(1..=MAX_COL);
+    let row1 = rng.random_range(1..=MAX_ROW);
+    let row2 = rng.random_range(row1..=MAX_ROW);
+    let col1 = rng.random_range(1..=MAX_COL);
     let other = random_sheet(rng, sheets);
     let col_letter = Coord::col_to_letters(col1 - 1);
-    match rng.gen_range(0..8) {
+    match rng.random_range(0..8) {
         0 => format!("={col_letter}{row1}+1"),
         1 => format!("=SUM(A{row1}:B{row2})"),
         2 => "=SUM(A1:H10)".to_string(),
@@ -462,17 +483,17 @@ fn run_campaign(campaign: Campaign) -> CampaignStats {
     let mut stats = CampaignStats::default();
 
     for operation in 0..campaign.operations {
-        let force_redo = can_redo && rng.gen_bool(0.4);
+        let force_redo = can_redo && rng.random_bool(0.4);
         if force_redo {
             engine.redo_logged(&mut undo, &mut log).unwrap();
             can_redo = false;
             stats.redo += 1;
         }
 
-        let choice = rng.gen_range(0..100);
+        let choice = rng.random_range(0..100);
         let sheet = random_sheet(&mut rng, &sheets).to_string();
-        let row = rng.gen_range(1..=MAX_ROW);
-        let col = rng.gen_range(1..=MAX_COL);
+        let row = rng.random_range(1..=MAX_ROW);
+        let col = rng.random_range(1..=MAX_COL);
 
         match choice {
             _ if force_redo => {}
@@ -483,7 +504,7 @@ fn run_campaign(campaign: Campaign) -> CampaignStats {
                             &sheet,
                             row,
                             col,
-                            LiteralValue::Number(rng.gen_range(-100.0..100.0)),
+                            LiteralValue::Number(rng.random_range(-100.0..100.0)),
                         )
                     })
                     .unwrap();
@@ -528,7 +549,7 @@ fn run_campaign(campaign: Campaign) -> CampaignStats {
             }
             72..=79 => {
                 let formulas = engine.graph.formula_vertices();
-                if let Some(formula) = formulas.get(rng.gen_range(0..formulas.len().max(1))) {
+                if let Some(formula) = formulas.get(rng.random_range(0..formulas.len().max(1))) {
                     let target = engine.graph.get_cell_ref(*formula).unwrap();
                     let target_sheet = engine.graph.sheet_name(target.sheet_id).to_string();
                     engine
@@ -790,43 +811,54 @@ fn name_target_still_drives_recalculation_after_an_unrelated_default_sheet_delet
     );
 }
 
-// T2 finding AST_EDGE_UNDO_EMPTY_PLACEHOLDER: see the matching entry in the T2 worker report.
-// GitHub issue #301's review extension confirms that redo also fails to rebuild the edge.
+// Regression pin for GitHub issue #301 (finding AST_EDGE_UNDO_EMPTY_PLACEHOLDER).
+//
+// `D4 = C6+1` reads an empty cell. A logged write to `C6` followed by undo, or by undo and redo,
+// must leave `D4` depending on `C6`: a later write to `C6` has to reach `D4`.
 #[test]
-#[ignore = "known T2 divergence: undo and redo of an empty-placeholder write drop its edge"]
 fn undoing_value_write_to_referenced_empty_placeholder_preserves_formula_edge() {
-    let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
-    engine
-        .set_cell_formula("Sheet1", 4, 4, parse("=C6+1").unwrap())
-        .unwrap();
-    assert_structural_parity(&engine, 0xc0de_0005, 0);
+    for redo in [false, true] {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_formula("Sheet1", 4, 4, parse("=C6+1").unwrap())
+            .unwrap();
+        engine.evaluate_all().unwrap();
 
-    let mut log = ChangeLog::new();
-    engine
-        .action_with_logger(&mut log, "write-placeholder", |action| {
-            action.set_cell_value("Sheet1", 6, 3, LiteralValue::Number(7.0))
-        })
-        .unwrap();
-    let mut undo = UndoEngine::new();
-    engine.undo_logged(&mut undo, &mut log).unwrap();
-    let formula = engine.graph.formula_vertices()[0];
-    assert!(engine.graph.get_dependencies(formula).is_empty());
+        let mut log = ChangeLog::new();
+        engine
+            .action_with_logger(&mut log, "write-placeholder", |action| {
+                action.set_cell_value("Sheet1", 6, 3, LiteralValue::Number(7.0))
+            })
+            .unwrap();
+        let mut undo = UndoEngine::new();
+        engine.undo_logged(&mut undo, &mut log).unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 4, 4),
+            Some(LiteralValue::Number(1.0)),
+            "redo={redo}: undo restores the empty C6"
+        );
+        if redo {
+            engine.redo_logged(&mut undo, &mut log).unwrap();
+            engine.evaluate_all().unwrap();
+            assert_eq!(
+                engine.get_cell_value("Sheet1", 4, 4),
+                Some(LiteralValue::Number(8.0)),
+                "redo restores C6 = 7"
+            );
+        }
+        assert_structural_parity(&engine, 0xc0de_0005, 1);
 
-    engine.redo_logged(&mut undo, &mut log).unwrap();
-    let dependencies_after_redo = engine.graph.get_dependencies(formula);
-    assert!(dependencies_after_redo.is_empty());
-    let formulas = engine.graph.formula_vertices();
-    engine.graph.clear_dirty_flags(&formulas);
-    engine
-        .set_cell_value("Sheet1", 6, 3, LiteralValue::Number(555.0))
-        .unwrap();
-    assert!(!engine.graph.is_dirty(formula));
-    engine.evaluate_all().unwrap();
-    assert_eq!(engine.get_cell_value("Sheet1", 4, 4), None);
-    assert!(
-        !dependencies_after_redo.is_empty(),
-        "redo must rebuild the C6 edge so a later C6 write dirties and evaluates D4"
-    );
+        engine
+            .set_cell_value("Sheet1", 6, 3, LiteralValue::Number(555.0))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 4, 4),
+            Some(LiteralValue::Number(556.0)),
+            "redo={redo}: a later C6 write must reach D4"
+        );
+    }
 }
 
 // Regression pin for GitHub issue #304 (finding AST_EDGE_INSERT_SHIFTS_NAME_VERTEX_ONTO_GRID).
@@ -1042,22 +1074,20 @@ fn default_sheet_inserts_never_bind_a_reference_to_a_symbol_vertex() {
         "an expanded range must not pick up a symbol vertex"
     );
 
-    // Every address a symbol would have been shifted onto resolves to a cell-like vertex — the
-    // empty placeholders the range above created — never to a symbol.
+    // Every address a symbol would have been shifted onto resolves to no vertex at all (a
+    // reference creates none, decision 27; this used to be an empty placeholder) — never to a
+    // symbol — and the covering formula reads it as a cell.
+    let covered = graph_shape(&engine.graph, covering).cells;
     for (row, col) in [(1u32, 1u32), (2, 2), (3, 3), (4, 4), (5, 5)] {
         let cell = CellRef::new(sheet1, Coord::from_excel(row, col, true, true));
-        let resolved = engine
-            .graph
-            .get_vertex_for_cell(&cell)
-            .expect("the covering range materialised a placeholder here");
-        assert!(
-            !engine.graph.vertex_addr(resolved).is_symbol(),
-            "Sheet1 row {row} col {col} must not resolve to a symbol vertex"
-        );
         assert_eq!(
-            engine.graph.get_vertex_kind(resolved),
-            VertexKind::Empty,
-            "Sheet1 row {row} col {col} must resolve to an empty placeholder"
+            engine.graph.get_vertex_for_cell(&cell),
+            None,
+            "Sheet1 row {row} col {col} must not resolve to a vertex"
+        );
+        assert!(
+            covered.contains(&cell),
+            "Sheet1 row {row} col {col} is a cell dependency of the covering formula"
         );
     }
     engine

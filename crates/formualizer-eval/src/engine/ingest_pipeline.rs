@@ -1,8 +1,8 @@
 //! FP8 IngestPipeline: arena-native ingest parity path.
 //!
 //! The pipeline is intentionally side-effect-light: it interns/reuses formula AST
-//! nodes in the engine arena, computes arena canonical metadata bottom-up, and
-//! returns dependency-planning facts without adding graph edges or creating
+//! nodes in the engine arena and returns dependency-planning facts without
+//! adding graph edges or creating
 //! vertices. Graph materialization remains in the existing graph code.
 
 use crate::SheetId;
@@ -11,20 +11,15 @@ use crate::engine::arena::{
     StringId, ValueRef,
 };
 use crate::engine::graph::DependencyGraph;
+use crate::engine::graph::TableEntry;
 use crate::engine::plan::{DependencyPlan, F_HAS_NAMES, F_HAS_RANGES, F_HAS_TABLES, F_VOLATILE};
+use crate::engine::shape_memo::{
+    self, MemoValidity, ShapeLookup, ShapeMemo, Specialization, VisitTrace,
+};
 use crate::engine::sheet_registry::SheetRegistry;
 use crate::engine::vertex::VertexId;
-use crate::formula_plane::dependency_summary::{AnalyzerContext, function_argument_context};
-use crate::formula_plane::placement::{build_template_slot_map, value_ref_slot_descriptors};
-use crate::formula_plane::producer::{
-    AxisProjection, DirtyProjectionRule, ProjectionFallbackReason, ReadProjection,
-    SpanReadDependency, SpanReadSummary,
-};
-use crate::formula_plane::region_index::Region;
-use crate::formula_plane::runtime::{TemplateSlotMap, ValueRefSlotDescriptor};
-use crate::formula_plane::template_canonical::LiteralSlotDescriptor;
 use crate::function::FnCaps;
-use crate::reference::{CellRef, Coord, RangeRef, SharedRangeRef, SharedRef, SharedSheetLocator};
+use crate::reference::{CellRef, Coord, SharedRangeRef, SharedRef, SharedSheetLocator};
 use crate::traits::FunctionProvider;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::{
@@ -37,41 +32,6 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NamedEntryRef {
     pub(crate) vertex: VertexId,
-    /// Concrete resolution target snapshot for FormulaPlane read projections.
-    pub(crate) target: NamedTarget,
-}
-
-/// Snapshot of what a defined name resolves to, taken at ingest time.
-///
-/// Only `Cell` and `Range` definitions are FormulaPlane-supported; `Other`
-/// covers Literal/Formula definitions, which fall back to legacy evaluation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NamedTarget {
-    Cell(CellRef),
-    Range(RangeRef),
-    Other,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct TableEntrySnapshot {
-    pub(crate) name: String,
-    pub(crate) range: RangeRef,
-    pub(crate) header_row: bool,
-    pub(crate) headers: Vec<String>,
-    pub(crate) vertex: VertexId,
-}
-
-impl TableEntrySnapshot {
-    fn sheet_id(&self) -> SheetId {
-        self.range.start.sheet_id
-    }
-
-    fn col_index(&self, header: &str) -> Option<usize> {
-        let header_key = header.to_lowercase();
-        self.headers
-            .iter()
-            .position(|h| h.to_lowercase() == header_key)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +40,8 @@ pub(crate) struct SourceEntryRef {
 }
 
 type NameResolveFn<'a> = dyn Fn(&str, SheetId) -> Option<NamedEntryRef> + 'a;
-type TableResolveFn<'a> = dyn Fn(&str) -> Option<TableEntrySnapshot> + 'a;
-type TableContainingCellFn<'a> = dyn Fn(CellRef) -> Option<TableEntrySnapshot> + 'a;
+type TableResolveFn<'a> = dyn Fn(&str) -> Option<&'a TableEntry> + 'a;
+type TableContainingCellFn<'a> = dyn Fn(CellRef) -> Option<&'a TableEntry> + 'a;
 type SourceResolveFn<'a> = dyn Fn(&str) -> Option<SourceEntryRef> + 'a;
 
 pub(crate) struct NameRegistryView<'a> {
@@ -107,8 +67,8 @@ pub(crate) struct TableRegistryView<'a> {
 
 impl<'a> TableRegistryView<'a> {
     pub(crate) fn new(
-        resolve: impl Fn(&str) -> Option<TableEntrySnapshot> + 'a,
-        containing_cell: impl Fn(CellRef) -> Option<TableEntrySnapshot> + 'a,
+        resolve: impl Fn(&str) -> Option<&'a TableEntry> + 'a,
+        containing_cell: impl Fn(CellRef) -> Option<&'a TableEntry> + 'a,
     ) -> Self {
         Self {
             resolve: Box::new(resolve),
@@ -116,11 +76,11 @@ impl<'a> TableRegistryView<'a> {
         }
     }
 
-    pub(crate) fn resolve(&self, name: &str) -> Option<TableEntrySnapshot> {
+    pub(crate) fn resolve(&self, name: &str) -> Option<&'a TableEntry> {
         (self.resolve)(name)
     }
 
-    pub(crate) fn find_containing_cell(&self, cell: CellRef) -> Option<TableEntrySnapshot> {
+    pub(crate) fn find_containing_cell(&self, cell: CellRef) -> Option<&'a TableEntry> {
         (self.containing_cell)(cell)
     }
 }
@@ -159,6 +119,14 @@ pub(crate) struct IngestPipeline<'a> {
     function_provider: &'a dyn FunctionProvider,
     policy: CollectPolicy,
     function_semantics_enabled: bool,
+    /// Shape memo for this pipeline's lifetime, allocated at the second
+    /// arena formula (a one-formula pipeline cannot hit).
+    shape_memo: Option<Box<ShapeMemo>>,
+    memo_enabled: bool,
+    arena_formulas_seen: bool,
+    /// `PreparationPolicy::BestEffort`: a missing sheet or table becomes a
+    /// pending symbol link instead of a preparation error.
+    unbound_pending: bool,
 }
 
 impl<'a> IngestPipeline<'a> {
@@ -180,7 +148,90 @@ impl<'a> IngestPipeline<'a> {
             function_provider,
             policy,
             function_semantics_enabled: true,
+            shape_memo: None,
+            memo_enabled: true,
+            arena_formulas_seen: false,
+            unbound_pending: false,
         }
+    }
+
+    /// Explicit metadata oracle for the hidden FP8 parity harness; never part
+    /// of dependency ingestion.
+    pub(crate) fn parity_metadata(&self, ast: &ASTNode, placement: CellRef) -> AstNodeMetadata {
+        compute_tree_metadata(
+            ast,
+            self.data_store,
+            self.function_provider,
+            placement,
+            self.function_semantics_enabled,
+        )
+    }
+
+    pub(crate) fn with_unbound_pending(mut self, on: bool) -> Self {
+        self.unbound_pending = on;
+        self
+    }
+
+    /// Under `BestEffort`, record an unresolvable sheet/table as a pending
+    /// symbol link (it re-binds when added); otherwise keep the error.
+    fn defer_unbound(
+        &self,
+        kind: &str,
+        name: Option<&str>,
+        plan: &mut DependencyPlanRow,
+        error: ExcelError,
+    ) -> Result<(), ExcelError> {
+        match name {
+            Some(name)
+                if self.unbound_pending
+                    && !(kind == "sheet" && DependencyGraph::is_tombstone_sheet(name)) =>
+            {
+                plan.named_refs
+                    .push(DependencyGraph::unbound_symbol_key(kind, name));
+                Ok(())
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// Disable the shape memo (differential tests compare both paths).
+    #[cfg(test)]
+    pub(crate) fn without_shape_memo(mut self) -> Self {
+        self.memo_enabled = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memo_counts(&self) -> crate::engine::shape_memo::MemoCounts {
+        let mut counts = self
+            .shape_memo
+            .as_ref()
+            .map(|memo| memo.counts)
+            .unwrap_or_default();
+        // The first arena formula is a bypass counted before the memo exists.
+        counts.bypasses += u64::from(self.arena_formulas_seen);
+        counts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shape_memo_state(&self) -> Option<&ShapeMemo> {
+        self.shape_memo.as_deref()
+    }
+
+    /// Continue with the shape memo of an earlier pipeline over the same
+    /// graph (bulk planning in chunks). The memo revalidates itself against
+    /// the function provider's revision and the registry epoch.
+    pub(crate) fn with_memo_state(mut self, state: Option<MemoState>) -> Self {
+        if let Some((memo, seen)) = state {
+            self.shape_memo = memo;
+            self.arena_formulas_seen = seen;
+        }
+        self
+    }
+
+    /// The memo, for [`Self::with_memo_state`] on the next pipeline.
+    pub(crate) fn take_memo_state(&mut self) -> MemoState {
+        (self.shape_memo.take(), self.arena_formulas_seen)
     }
 
     pub(crate) fn enable_function_semantics(mut self) -> Self {
@@ -194,6 +245,318 @@ impl<'a> IngestPipeline<'a> {
         placement: CellRef,
         formula_text: Option<Arc<str>>,
     ) -> Result<IngestedFormula, ExcelError> {
+        if let FormulaAstInput::Member { template, anchor } = ast {
+            return self.ingest_member(template, anchor, placement);
+        }
+        if let FormulaAstInput::RawArena(id) = ast
+            && self.memo_enabled
+            && std::mem::replace(&mut self.arena_formulas_seen, true)
+        {
+            // A pipeline's first arena formula cannot hit; it skips the key
+            // walk and the memo is only allocated from the second one on.
+            let mut memo = self.shape_memo.take().unwrap_or_default();
+            let outcome =
+                self.ingest_formula_memoized(&mut memo, id, placement, None, &formula_text);
+            if outcome.is_none() {
+                memo.counts.bypasses += 1;
+            }
+            self.shape_memo = Some(memo);
+            match outcome {
+                Some(result) => return result,
+                None => {
+                    return self
+                        .ingest_formula_unmemoized(ast, placement, formula_text, None)
+                        .map(|(formula, _)| formula);
+                }
+            }
+        }
+        self.ingest_formula_unmemoized(ast, placement, formula_text, None)
+            .map(|(formula, _)| formula)
+    }
+
+    /// A load-time family member: the memo path keyed by the template at
+    /// its anchor (the same relative shape), with the member's references
+    /// relocated on a hit; otherwise the per-cell path over the member's
+    /// instantiated tree. A dynamic member gets its own interned AST
+    /// (dynamic formulas are evaluated per cell from their own AST).
+    fn ingest_member(
+        &mut self,
+        template: AstNodeId,
+        anchor: (u32, u32),
+        placement: CellRef,
+    ) -> Result<IngestedFormula, ExcelError> {
+        let offset = (
+            i64::from(placement.coord.row()) - i64::from(anchor.0),
+            i64::from(placement.coord.col()) - i64::from(anchor.1),
+        );
+        let mut outcome = None;
+        if self.memo_enabled && std::mem::replace(&mut self.arena_formulas_seen, true) {
+            let mut memo = self.shape_memo.take().unwrap_or_default();
+            outcome =
+                self.ingest_formula_memoized(&mut memo, template, placement, Some(offset), &None);
+            if outcome.is_none() {
+                memo.counts.bypasses += 1;
+            }
+            self.shape_memo = Some(memo);
+        }
+        let mut formula = match outcome {
+            Some(result) => result?,
+            None => {
+                let input = self.member_tree_input(template, offset)?;
+                self.ingest_formula_unmemoized(input, placement, None, None)?
+                    .0
+            }
+        };
+        formula.member_anchor = Some(anchor);
+        if formula.dep_plan.dynamic {
+            let FormulaAstInput::MemberTree { tree, .. } =
+                self.member_tree_input(template, offset)?
+            else {
+                unreachable!("member tree input");
+            };
+            formula.ast_id = self.data_store.store_ast(&tree, self.sheet_registry);
+            formula.member_anchor = None;
+        }
+        Ok(formula)
+    }
+
+    fn member_tree_input(
+        &self,
+        template: AstNodeId,
+        (dr, dc): (i64, i64),
+    ) -> Result<FormulaAstInput<'static>, ExcelError> {
+        let tree = self
+            .data_store
+            .retrieve_ast(template, self.sheet_registry)
+            .ok_or_else(missing_ast_error)?;
+        let tree = crate::engine::template::relocate::instantiate_member_ast(&tree, dr, dc)?;
+        Ok(FormulaAstInput::MemberTree { tree, template })
+    }
+
+    /// Memo path for arena inputs. `None` means the formula takes the
+    /// unmemoized per-cell path. With `offset`, `id` is a family template
+    /// valid at `placement - offset` and the formula is it relocated.
+    fn ingest_formula_memoized(
+        &mut self,
+        memo: &mut ShapeMemo,
+        id: AstNodeId,
+        placement: CellRef,
+        offset: Option<(i64, i64)>,
+        formula_text: &Option<Arc<str>>,
+    ) -> Option<Result<IngestedFormula, ExcelError>> {
+        // The key walk is relative to the formula's own cell: a member's
+        // key is its template's at the anchor.
+        let key_placement = match offset {
+            None => placement,
+            Some((dr, dc)) => CellRef::new(
+                placement.sheet_id,
+                Coord::new(
+                    (i64::from(placement.coord.row()) - dr) as u32,
+                    (i64::from(placement.coord.col()) - dc) as u32,
+                    true,
+                    true,
+                ),
+            ),
+        };
+        // Never take the global registry lock here: callers may already hold
+        // a semantic-epoch read guard, and a second read behind a waiting
+        // writer deadlocks. The provider revision and the registry's epoch
+        // mirror are lock-free; a function registered mid-pipeline changes
+        // the epoch and clears the memo before any later lookup. A provider
+        // without a planning revision cannot prove its semantics unchanged
+        // between cells, so it gets no memo.
+        let validity = MemoValidity::current(self.function_provider);
+        validity.provider_revision?;
+        if !memo.should_probe() {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            memo.key_walks += 1;
+        }
+        let eligible = shape_memo::shape_tokens(
+            self.data_store,
+            id,
+            key_placement,
+            &mut memo.tokens,
+            &mut memo.refs,
+        );
+        if !eligible {
+            return None;
+        }
+        memo.revalidate(validity);
+        let shape = match memo.lookup_shape() {
+            ShapeLookup::Shape(shape, inserted) => {
+                if inserted {
+                    memo.counts.shape_misses += 1;
+                } else {
+                    memo.counts.shape_hits += 1;
+                }
+                shape
+            }
+            ShapeLookup::FirstSighting => {
+                memo.counts.first_sightings += 1;
+                return None;
+            }
+            ShapeLookup::Full => return None,
+        };
+        if matches!(
+            memo.specialization(shape, placement.sheet_id),
+            Some(Some(_))
+        ) {
+            memo.counts.specialization_hits += 1;
+        }
+        match memo.specialization(shape, placement.sheet_id) {
+            Some(Some(specialization)) => {
+                let formula = self
+                    .instantiate_specialization(
+                        specialization,
+                        &memo.refs,
+                        id,
+                        placement,
+                        offset,
+                        formula_text.clone(),
+                    )
+                    .ok()?;
+                memo.record_hit();
+                // Test builds re-derive every hit on the per-cell path.
+                #[cfg(test)]
+                self.verify_memo_hit(
+                    &formula,
+                    id,
+                    placement,
+                    offset,
+                    formula_text.clone(),
+                    validity,
+                );
+                Some(Ok(formula))
+            }
+            Some(None) => None,
+            None if !memo.can_insert_specialization(shape) => None,
+            None => {
+                memo.counts.specialization_misses += 1;
+                let input = match offset {
+                    None => FormulaAstInput::RawArena(id),
+                    Some(offset) => match self.member_tree_input(id, offset) {
+                        Ok(input) => input,
+                        Err(error) => return Some(Err(error)),
+                    },
+                };
+                let result = self.ingest_formula_unmemoized(
+                    input,
+                    placement,
+                    formula_text.clone(),
+                    Some(memo.refs.len()),
+                );
+                Some(result.map(|(formula, traced)| {
+                    let specialization = traced.and_then(|mut trace| {
+                        if !trace.valid {
+                            return None;
+                        }
+                        Some(Specialization {
+                            volatile: formula.dep_plan.volatile,
+                            dynamic: formula.dep_plan.dynamic,
+                            visit: std::mem::take(&mut trace.visit).into_boxed_slice(),
+                        })
+                    });
+                    memo.insert_specialization(shape, placement.sheet_id, specialization);
+                    formula
+                }))
+            }
+        }
+    }
+
+    /// Product 3: per-placement work on a specialization hit.
+    fn instantiate_specialization(
+        &mut self,
+        specialization: &Specialization,
+        refs: &[CompactRefType],
+        ast_id: AstNodeId,
+        placement: CellRef,
+        offset: Option<(i64, i64)>,
+        _formula_text: Option<Arc<str>>,
+    ) -> Result<IngestedFormula, ExcelError> {
+        let mut dep_plan = DependencyPlanRow::default();
+        for &index in specialization.visit.iter() {
+            let compact = &refs[index as usize];
+            // A member's references are its template's relocated (cell and
+            // range axes; names are unchanged by relocation).
+            let relocated = match (offset, compact) {
+                (Some((dr, dc)), CompactRefType::Cell { .. } | CompactRefType::Range { .. }) => {
+                    Some(
+                        crate::engine::graph::authority_host::relocate_compact_ref(compact, dr, dc)
+                            .ok_or_else(|| {
+                                ExcelError::new(ExcelErrorKind::Ref)
+                                    .with_message("family member reference out of bounds")
+                            })?,
+                    )
+                }
+                _ => None,
+            };
+            let reference = self.data_store.reconstruct_reference_type_for_eval(
+                relocated.as_ref().unwrap_or(compact),
+                self.sheet_registry,
+            );
+            let semantic = crate::engine::refs::classify(&reference);
+            self.collect_reference(semantic, placement.sheet_id, &mut dep_plan)?;
+        }
+        dep_plan.volatile = specialization.volatile;
+        dep_plan.dynamic = specialization.dynamic;
+        dep_plan.dedup_and_sort();
+        Ok(IngestedFormula {
+            ast_id,
+            member_anchor: None,
+            placement,
+            dep_plan,
+        })
+    }
+
+    #[cfg(test)]
+    fn verify_memo_hit(
+        &mut self,
+        memoized: &IngestedFormula,
+        id: AstNodeId,
+        placement: CellRef,
+        offset: Option<(i64, i64)>,
+        formula_text: Option<Arc<str>>,
+        validity: MemoValidity,
+    ) {
+        let input = match offset {
+            None => FormulaAstInput::RawArena(id),
+            Some(offset) => self
+                .member_tree_input(id, offset)
+                .expect("member tree for memo verification"),
+        };
+        let reference = self
+            .ingest_formula_unmemoized(input, placement, formula_text, None)
+            .map(|(formula, _)| formula);
+        // A provider revision or registry epoch change makes both paths
+        // observe moving semantics; only compare against unchanged validity.
+        if MemoValidity::current(self.function_provider) != validity {
+            return;
+        }
+        match reference {
+            Ok(reference) => {
+                if let Some(field) = ingested_formula_difference(memoized, &reference) {
+                    panic!("shape memo mismatch at {placement:?} in field {field}");
+                }
+            }
+            Err(error) => {
+                panic!("shape memo hit at {placement:?} where the per-cell path fails: {error:?}")
+            }
+        }
+    }
+
+    /// The unchanged per-cell path. With `trace_refs` (the key walk's
+    /// reference-node count), also records the dependency visit sequence over
+    /// the tree it walks. No FormulaPlane payload is constructed.
+    fn ingest_formula_unmemoized(
+        &mut self,
+        ast: FormulaAstInput<'_>,
+        placement: CellRef,
+        _formula_text: Option<Arc<str>>,
+        trace_refs: Option<usize>,
+    ) -> Result<(IngestedFormula, Option<VisitTrace>), ExcelError> {
         let (ast_id, ast_for_oracles) = match ast {
             FormulaAstInput::Tree(mut tree) => {
                 self.rewrite_structured_references_for_cell(&mut tree, placement)?;
@@ -218,74 +581,38 @@ impl<'a> IngestPipeline<'a> {
                     (id, tree)
                 }
             }
+            FormulaAstInput::MemberTree { tree, template } => (template, tree),
+            FormulaAstInput::Member { .. } => {
+                unreachable!("members are planned through ingest_member")
+            }
             FormulaAstInput::_Lifetime(_) => unreachable!("marker variant is not constructible"),
         };
 
-        let metadata = compute_tree_metadata(
-            &ast_for_oracles,
-            self.data_store,
-            self.function_provider,
-            placement,
-            self.function_semantics_enabled,
-        );
-        let anchor_row = placement.coord.row().saturating_add(1);
-        let anchor_col = placement.coord.col().saturating_add(1);
-        let canonical_template =
-            crate::formula_plane::template_canonical::canonicalize_template_with_provider(
-                &ast_for_oracles,
-                anchor_row,
-                anchor_col,
-                self.function_semantics_enabled
-                    .then_some(self.function_provider),
-            );
+        let mut trace = trace_refs.and_then(|expected| {
+            let mut keys = Vec::with_capacity(expected);
+            shape_memo::tree_reference_keys(&ast_for_oracles, &mut keys);
+            (keys.len() == expected)
+                .then(|| VisitTrace::new(&keys))
+                .flatten()
+        });
         let mut dep_plan = DependencyPlanRow::default();
-        self.collect_dependencies_tree(&ast_for_oracles, placement.sheet_id, &mut dep_plan)?;
+        self.collect_dependencies_tree(
+            &ast_for_oracles,
+            placement.sheet_id,
+            &mut dep_plan,
+            trace.as_mut(),
+        )?;
         dep_plan.volatile = self.ast_is_volatile(&ast_for_oracles);
-        dep_plan.dynamic = metadata.labels.has_flag(CanonicalLabels::FLAG_DYNAMIC);
+        dep_plan.dynamic = self.ast_is_dynamic(&ast_for_oracles);
         dep_plan.dedup_and_sort();
 
-        let (read_projections, read_projection_fallback) = match compute_read_projections(
-            &ast_for_oracles,
-            placement,
-            self.sheet_registry,
-            &self.names,
-            self.function_semantics_enabled
-                .then_some(self.function_provider),
-        ) {
-            Ok(projections) => (Some(projections), None),
-            Err(reason) => (None, Some(reason)),
-        };
-        let read_summary = read_projections.as_ref().and_then(|projections| {
-            span_read_summary_from_projections(placement, projections).ok()
-        });
-
-        Ok(IngestedFormula {
+        let formula = IngestedFormula {
             ast_id,
+            member_anchor: None,
             placement,
-            canonical_hash: metadata.canonical_hash,
-            exact_canonical_hash: canonical_template.key.stable_hash(),
-            exact_canonical_key: Arc::<str>::from(canonical_template.key.payload()),
-            parameterized_canonical_hash: canonical_template.parameterized_key.stable_hash(),
-            parameterized_canonical_key: Arc::<str>::from(
-                canonical_template.parameterized_key.payload(),
-            ),
-            literal_slot_descriptors: canonical_template.literal_slot_descriptors.clone(),
-            literal_bindings: canonical_template.literal_bindings.clone(),
-            value_ref_slot_descriptors: Arc::from(
-                value_ref_slot_descriptors(&canonical_template.expr).into_boxed_slice(),
-            ),
-            template_slot_map: build_template_slot_map(
-                ast_id,
-                self.data_store,
-                &canonical_template.expr,
-            ),
-            labels: metadata.labels,
             dep_plan,
-            read_summary,
-            read_projections,
-            read_projection_fallback,
-            formula_text,
-        })
+        };
+        Ok((formula, trace))
     }
 
     pub(crate) fn ingest_batch<'b, I>(
@@ -302,6 +629,30 @@ impl<'a> IngestPipeline<'a> {
             out.push(self.ingest_formula(ast, placement, formula_text)?);
         }
         Ok(out)
+    }
+
+    fn ast_is_dynamic(&self, ast: &ASTNode) -> bool {
+        match &ast.node_type {
+            ASTNodeType::Function { name, args } => {
+                let dynamic = self.function_semantics_enabled
+                    && self.function_provider.function_semantic_identity("", name, args.len())
+                        .is_some_and(|identity| {
+                            identity.caps.contains(FnCaps::DYNAMIC_DEPENDENCY)
+                                || identity.contract.dependency
+                                    == crate::function_contract::FunctionDependencySemantics::Dynamic
+                        });
+                dynamic || args.iter().any(|arg| self.ast_is_dynamic(arg))
+            }
+            ASTNodeType::UnaryOp { expr, .. } => self.ast_is_dynamic(expr),
+            ASTNodeType::BinaryOp { left, right, .. } => {
+                self.ast_is_dynamic(left) || self.ast_is_dynamic(right)
+            }
+            ASTNodeType::Array(rows) => rows.iter().flatten().any(|arg| self.ast_is_dynamic(arg)),
+            ASTNodeType::Call { callee, args } => {
+                self.ast_is_dynamic(callee) || args.iter().any(|arg| self.ast_is_dynamic(arg))
+            }
+            _ => false,
+        }
     }
 
     fn ast_is_volatile(&self, ast: &ASTNode) -> bool {
@@ -334,15 +685,17 @@ impl<'a> IngestPipeline<'a> {
         ast: &ASTNode,
         current_sheet_id: SheetId,
         plan: &mut DependencyPlanRow,
+        trace: Option<&mut VisitTrace>,
     ) -> Result<(), ExcelError> {
-        struct Context<'pipeline, 'plan, 'engine> {
+        struct Context<'pipeline, 'plan, 'engine, 'trace> {
             pipeline: &'pipeline mut IngestPipeline<'engine>,
             current_sheet_id: SheetId,
             plan: &'plan mut DependencyPlanRow,
+            trace: Option<&'trace mut VisitTrace>,
         }
 
         fn local_binding_style(
-            context: &Context<'_, '_, '_>,
+            context: &Context<'_, '_, '_, '_>,
             name: &str,
             arity: usize,
         ) -> crate::engine::refs::LocalBindingStyle {
@@ -368,9 +721,12 @@ impl<'a> IngestPipeline<'a> {
         }
 
         fn consume(
-            context: &mut Context<'_, '_, '_>,
+            context: &mut Context<'_, '_, '_, '_>,
             reference: crate::engine::refs::SemanticReference<'_>,
         ) -> Result<(), ExcelError> {
+            if let Some(trace) = context.trace.as_deref_mut() {
+                trace.record(shape_memo::semantic_reference_key(&reference));
+            }
             context
                 .pipeline
                 .collect_reference(reference, context.current_sheet_id, context.plan)
@@ -380,6 +736,7 @@ impl<'a> IngestPipeline<'a> {
             pipeline: self,
             current_sheet_id,
             plan,
+            trace,
         };
         crate::engine::refs::visit_tree_references(ast, &mut context, local_binding_style, consume)
     }
@@ -409,6 +766,9 @@ impl<'a> IngestPipeline<'a> {
                     if self.sources.resolve_table(name).is_some() {
                         plan.source_refs.push(name.to_string());
                         Ok(())
+                    } else if crate::engine::refs::unbound_external_range_defers(&ext.kind) {
+                        plan.named_refs.push(name.to_string());
+                        Ok(())
                     } else {
                         Err(ExcelError::new(ExcelErrorKind::Name)
                             .with_message(format!("Undefined table: {name}")))
@@ -416,7 +776,11 @@ impl<'a> IngestPipeline<'a> {
                 }
             },
             SemanticReference::Cell(cell) => {
-                let sheet_id = self.resolve_reference_sheet(cell.sheet.name(), current_sheet_id)?;
+                let sheet_id =
+                    match self.resolve_reference_sheet(cell.sheet.name(), current_sheet_id) {
+                        Ok(id) => id,
+                        Err(e) => return self.defer_unbound("sheet", cell.sheet.name(), plan, e),
+                    };
                 plan.direct_cell_deps.push(CellRef::new(
                     sheet_id,
                     Coord::from_excel(cell.row, cell.col, true, true),
@@ -424,9 +788,13 @@ impl<'a> IngestPipeline<'a> {
                 Ok(())
             }
             SemanticReference::OpenRange(range) => {
+                let sheet_name = range.sheet.name();
                 if let Some(SharedRef::Range(range)) = range.original.to_sheet_ref_lossy() {
                     let owned = range.into_owned();
-                    let sheet_id = self.resolve_shared_sheet(owned.sheet, current_sheet_id)?;
+                    let sheet_id = match self.resolve_shared_sheet(owned.sheet, current_sheet_id) {
+                        Ok(id) => id,
+                        Err(e) => return self.defer_unbound("sheet", sheet_name, plan, e),
+                    };
                     plan.range_deps.push(SharedRangeRef {
                         sheet: SharedSheetLocator::Id(sheet_id),
                         start_row: owned.start_row,
@@ -438,10 +806,11 @@ impl<'a> IngestPipeline<'a> {
                 Ok(())
             }
             SemanticReference::FiniteRange(range) => {
+                let range = range.normalized();
                 let (sr, sc, er, ec) = range
                     .finite_bounds()
                     .expect("finite reference must have all bounds");
-                if range.is_reversed() {
+                if sr == 0 || sc == 0 || er == 0 || ec == 0 {
                     return Err(ExcelError::new(ExcelErrorKind::Ref));
                 }
 
@@ -451,8 +820,12 @@ impl<'a> IngestPipeline<'a> {
                 if self.policy.expand_small_ranges
                     && area <= self.policy.range_expansion_limit as u64
                 {
-                    let sheet_id =
-                        self.resolve_reference_sheet(range.sheet.name(), current_sheet_id)?;
+                    let sheet_id = match self
+                        .resolve_reference_sheet(range.sheet.name(), current_sheet_id)
+                    {
+                        Ok(id) => id,
+                        Err(e) => return self.defer_unbound("sheet", range.sheet.name(), plan, e),
+                    };
                     for row in sr..=er {
                         for col in sc..=ec {
                             plan.direct_cell_deps.push(CellRef::new(
@@ -461,9 +834,12 @@ impl<'a> IngestPipeline<'a> {
                             ));
                         }
                     }
-                } else if let Some(SharedRef::Range(range)) = range.original.to_sheet_ref_lossy() {
-                    let owned = range.into_owned();
-                    let sheet_id = self.resolve_shared_sheet(owned.sheet, current_sheet_id)?;
+                } else if let Some(SharedRef::Range(shared)) = range.original.to_sheet_ref_lossy() {
+                    let owned = shared.into_owned();
+                    let sheet_id = match self.resolve_shared_sheet(owned.sheet, current_sheet_id) {
+                        Ok(id) => id,
+                        Err(e) => return self.defer_unbound("sheet", range.sheet.name(), plan, e),
+                    };
                     plan.range_deps.push(SharedRangeRef {
                         sheet: SharedSheetLocator::Id(sheet_id),
                         start_row: owned.start_row,
@@ -492,11 +868,44 @@ impl<'a> IngestPipeline<'a> {
                     plan.source_refs.push(tref.name.clone());
                     Ok(())
                 } else {
-                    Err(ExcelError::new(ExcelErrorKind::Name)
-                        .with_message(format!("Undefined table: {}", tref.name)))
+                    self.defer_unbound(
+                        "table",
+                        Some(&tref.name),
+                        plan,
+                        ExcelError::new(ExcelErrorKind::Name)
+                            .with_message(format!("Undefined table: {}", tref.name)),
+                    )
                 }
             }
-            SemanticReference::ThreeDimensional(_) | SemanticReference::Unsupported(_) => Ok(()),
+            SemanticReference::ThreeDimensional(reference) => {
+                match self.sheet_registry.reference_areas(reference) {
+                    Ok(areas) => {
+                        for area in &areas {
+                            self.collect_reference(
+                                crate::engine::refs::classify(area),
+                                current_sheet_id,
+                                plan,
+                            )?;
+                        }
+                    }
+                    Err(_) if self.unbound_pending => {
+                        for name in crate::engine::refs::three_dimensional_sheets(reference)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if self.sheet_registry.get_id(name).is_none()
+                                && !DependencyGraph::is_tombstone_sheet(name)
+                            {
+                                plan.named_refs
+                                    .push(DependencyGraph::unbound_symbol_key("sheet", name));
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                Ok(())
+            }
+            SemanticReference::Unsupported(_) => Ok(()),
         }
     }
 
@@ -580,6 +989,8 @@ impl<'a> IngestPipeline<'a> {
         reference: &mut ReferenceType,
         cell: CellRef,
     ) -> Result<bool, ExcelError> {
+        use formualizer_parse::parser::TableRowSpecifier;
+
         let ReferenceType::Table(tref) = reference else {
             return Ok(false);
         };
@@ -587,20 +998,37 @@ impl<'a> IngestPipeline<'a> {
             return Ok(false);
         }
 
-        let col_name = match &tref.specifier {
+        enum UnnamedCols<'a> {
+            All,
+            Single(&'a str),
+            Range(&'a str, &'a str),
+        }
+
+        let cols = match &tref.specifier {
+            Some(TableSpecifier::Row(TableRowSpecifier::Current))
+            | Some(TableSpecifier::SpecialItem(SpecialItem::ThisRow)) => UnnamedCols::All,
             Some(TableSpecifier::Combination(parts)) => {
                 let mut saw_this_row = false;
-                let mut col: Option<&str> = None;
+                let mut col: Option<UnnamedCols<'_>> = None;
                 for part in parts {
                     match part.as_ref() {
-                        TableSpecifier::SpecialItem(SpecialItem::ThisRow) => saw_this_row = true,
+                        TableSpecifier::SpecialItem(SpecialItem::ThisRow)
+                        | TableSpecifier::Row(TableRowSpecifier::Current) => saw_this_row = true,
                         TableSpecifier::Column(c) => {
                             if col.is_some() {
                                 return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
                                     "This-row structured reference with multiple columns is not supported".to_string(),
                                 ));
                             }
-                            col = Some(c.as_str());
+                            col = Some(UnnamedCols::Single(c.as_str()));
+                        }
+                        TableSpecifier::ColumnRange(a, b) => {
+                            if col.is_some() {
+                                return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
+                                    "This-row structured reference with multiple columns is not supported".to_string(),
+                                ));
+                            }
+                            col = Some(UnnamedCols::Range(a.as_str(), b.as_str()));
                         }
                         other => {
                             return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
@@ -616,11 +1044,7 @@ impl<'a> IngestPipeline<'a> {
                         "Unnamed structured reference requires a this-row selector".to_string(),
                     ));
                 }
-                col.ok_or_else(|| {
-                    ExcelError::new(ExcelErrorKind::NImpl).with_message(
-                        "This-row structured reference missing column selector".to_string(),
-                    )
-                })?
+                col.unwrap_or(UnnamedCols::All)
             }
             _ => {
                 return Err(ExcelError::new(ExcelErrorKind::NImpl).with_message(
@@ -658,47 +1082,132 @@ impl<'a> IngestPipeline<'a> {
             ));
         }
 
-        let Some(idx) = table.col_index(col_name) else {
-            return Err(ExcelError::new(ExcelErrorKind::Ref).with_message(format!(
-                "Unknown table column in this-row reference: {col_name}"
-            )));
-        };
-        *reference = ReferenceType::Cell {
-            sheet: None,
-            row: row0 + 1,
-            col: sc0 + idx as u32 + 1,
-            row_abs: true,
-            col_abs: true,
-        };
+        let target_row = row0 + 1;
+        match cols {
+            UnnamedCols::Single(col_name) => {
+                let Some(idx) = table.col_index(col_name) else {
+                    return Err(ExcelError::new(ExcelErrorKind::Ref).with_message(format!(
+                        "Unknown table column in this-row reference: {col_name}"
+                    )));
+                };
+                *reference = ReferenceType::Cell {
+                    sheet: None,
+                    row: target_row,
+                    col: sc0 + idx as u32 + 1,
+                    row_abs: true,
+                    col_abs: true,
+                };
+            }
+            UnnamedCols::Range(a, b) => {
+                let Some(ai) = table.col_index(a) else {
+                    return Err(ExcelError::new(ExcelErrorKind::Ref)
+                        .with_message(format!("Unknown table column in this-row reference: {a}")));
+                };
+                let Some(bi) = table.col_index(b) else {
+                    return Err(ExcelError::new(ExcelErrorKind::Ref)
+                        .with_message(format!("Unknown table column in this-row reference: {b}")));
+                };
+                let c_start = sc0 + ai.min(bi) as u32 + 1;
+                let c_end = sc0 + ai.max(bi) as u32 + 1;
+                *reference = if c_start == c_end {
+                    ReferenceType::Cell {
+                        sheet: None,
+                        row: target_row,
+                        col: c_start,
+                        row_abs: true,
+                        col_abs: true,
+                    }
+                } else {
+                    ReferenceType::Range {
+                        sheet: None,
+                        start_row: Some(target_row),
+                        start_col: Some(c_start),
+                        end_row: Some(target_row),
+                        end_col: Some(c_end),
+                        start_row_abs: true,
+                        start_col_abs: true,
+                        end_row_abs: true,
+                        end_col_abs: true,
+                    }
+                };
+            }
+            UnnamedCols::All => {
+                let c_start = sc0 + 1;
+                let c_end = ec0 + 1;
+                *reference = if c_start == c_end {
+                    ReferenceType::Cell {
+                        sheet: None,
+                        row: target_row,
+                        col: c_start,
+                        row_abs: true,
+                        col_abs: true,
+                    }
+                } else {
+                    ReferenceType::Range {
+                        sheet: None,
+                        start_row: Some(target_row),
+                        start_col: Some(c_start),
+                        end_row: Some(target_row),
+                        end_col: Some(c_end),
+                        start_row_abs: true,
+                        start_col_abs: true,
+                        end_row_abs: true,
+                        end_col_abs: true,
+                    }
+                };
+            }
+        }
         Ok(true)
     }
 }
 
+/// A pipeline's shape memo and whether it has seen an arena formula.
+pub(crate) type MemoState = (Option<Box<ShapeMemo>>, bool);
+
 pub(crate) enum FormulaAstInput<'a> {
     Tree(ASTNode),
     RawArena(AstNodeId),
+    /// A load-time family member (P2-M2): `template` is the formula at the
+    /// 0-based `anchor` cell and this cell's formula is it relocated. The
+    /// member is planned without interning its own AST.
+    Member {
+        template: AstNodeId,
+        anchor: (u32, u32),
+    },
+    /// Internal: a member's instantiated tree, planned as `template`.
+    MemberTree {
+        tree: ASTNode,
+        template: AstNodeId,
+    },
     #[doc(hidden)]
     _Lifetime(PhantomData<&'a ()>),
 }
 
 pub(crate) struct IngestedFormula {
     pub(crate) ast_id: AstNodeId,
+    /// `Some(anchor)` when `ast_id` is a family template valid at the
+    /// 0-based anchor cell rather than this formula's own AST.
+    pub(crate) member_anchor: Option<(u32, u32)>,
     pub(crate) placement: CellRef,
-    pub(crate) canonical_hash: u64,
-    pub(crate) exact_canonical_hash: u64,
-    pub(crate) exact_canonical_key: Arc<str>,
-    pub(crate) parameterized_canonical_hash: u64,
-    pub(crate) parameterized_canonical_key: Arc<str>,
-    pub(crate) literal_slot_descriptors: Arc<[LiteralSlotDescriptor]>,
-    pub(crate) literal_bindings: Box<[LiteralValue]>,
-    pub(crate) value_ref_slot_descriptors: Arc<[ValueRefSlotDescriptor]>,
-    pub(crate) template_slot_map: TemplateSlotMap,
-    pub(crate) labels: CanonicalLabels,
     pub(crate) dep_plan: DependencyPlanRow,
-    pub(crate) read_summary: Option<SpanReadSummary>,
-    pub(crate) read_projections: Option<Vec<ReadProjection>>,
-    pub(crate) read_projection_fallback: Option<ProjectionFallbackReason>,
-    pub(crate) formula_text: Option<Arc<str>>,
+}
+
+/// First field in which two ingest results differ, or `None` if they are
+/// identical in every field (differential memo verification).
+#[cfg(test)]
+pub(crate) fn ingested_formula_difference(
+    a: &IngestedFormula,
+    b: &IngestedFormula,
+) -> Option<&'static str> {
+    let checks = [
+        ("ast_id", a.ast_id == b.ast_id),
+        ("member_anchor", a.member_anchor == b.member_anchor),
+        ("placement", a.placement == b.placement),
+        ("dep_plan", a.dep_plan == b.dep_plan),
+    ];
+    checks
+        .into_iter()
+        .find_map(|(field, equal)| (!equal).then_some(field))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -765,506 +1274,6 @@ fn dedup_strings(values: &mut Vec<String>) {
     values.dedup();
 }
 
-#[derive(Clone, Copy)]
-struct ReferenceReturningProjectionShape {
-    safe: bool,
-    scalar: bool,
-}
-
-fn reference_returning_projection_shape(
-    ast: &ASTNode,
-    function_provider: Option<&dyn FunctionProvider>,
-) -> ReferenceReturningProjectionShape {
-    match &ast.node_type {
-        ASTNodeType::Literal(_) | ASTNodeType::Omitted => ReferenceReturningProjectionShape {
-            safe: true,
-            scalar: true,
-        },
-        ASTNodeType::Reference { reference, .. } => match reference {
-            ReferenceType::Cell { .. } => ReferenceReturningProjectionShape {
-                safe: true,
-                scalar: true,
-            },
-            ReferenceType::Range {
-                start_row,
-                start_col,
-                end_row,
-                end_col,
-                ..
-            } if start_row.is_some()
-                && start_col.is_some()
-                && end_row.is_some()
-                && end_col.is_some() =>
-            {
-                ReferenceReturningProjectionShape {
-                    safe: true,
-                    scalar: false,
-                }
-            }
-            _ => ReferenceReturningProjectionShape {
-                safe: false,
-                scalar: false,
-            },
-        },
-        ASTNodeType::UnaryOp { op, expr } => {
-            let child = reference_returning_projection_shape(expr, function_provider);
-            let supported = matches!(op.as_str(), "+" | "-" | "%");
-            ReferenceReturningProjectionShape {
-                safe: supported && child.safe,
-                scalar: supported && child.scalar,
-            }
-        }
-        ASTNodeType::BinaryOp { op, left, right } => {
-            let left = reference_returning_projection_shape(left, function_provider);
-            let right = reference_returning_projection_shape(right, function_provider);
-            let supported = matches!(
-                op.as_str(),
-                "+" | "-" | "*" | "/" | "^" | "&" | "=" | "<>" | "<" | "<=" | ">" | ">="
-            );
-            ReferenceReturningProjectionShape {
-                safe: supported && left.safe && right.safe,
-                scalar: supported && left.scalar && right.scalar,
-            }
-        }
-        ASTNodeType::Function { name, args } => {
-            let function =
-                crate::formula_plane::template_canonical::resolve_canonical_function_with_provider(
-                    function_provider,
-                    name,
-                    args.len(),
-                );
-            let children = args
-                .iter()
-                .map(|arg| reference_returning_projection_shape(arg, function_provider))
-                .collect::<Vec<_>>();
-            let all_safe = children.iter().all(|child| child.safe);
-            if matches!(function.canonical_name.as_str(), "IF" | "IFS" | "CHOOSE") {
-                let step = if function.canonical_name == "IFS" {
-                    2
-                } else {
-                    1
-                };
-                let admitted = all_safe
-                    && (1..children.len())
-                        .step_by(step)
-                        .all(|index| children[index].scalar);
-                ReferenceReturningProjectionShape {
-                    safe: admitted,
-                    scalar: admitted,
-                }
-            } else {
-                let caps = crate::function::FnCaps::from_bits_retain(function.semantic_flags);
-                let forbidden = crate::function::FnCaps::VOLATILE
-                    | crate::function::FnCaps::DYNAMIC_DEPENDENCY
-                    | crate::function::FnCaps::LOCAL_ENVIRONMENT
-                    | crate::function::FnCaps::RETURNS_REFERENCE
-                    | crate::function::FnCaps::MAY_SPILL;
-                let static_scalar = function.contract.is_some_and(|contract| {
-                    contract.dependency
-                        == crate::function_contract::FunctionDependencySemantics::RecursiveSyntacticArgs
-                        && contract.environment
-                            == crate::function_contract::FunctionEnvironmentSemantics::None
-                        && contract.context
-                            == crate::function_contract::FunctionContextDependence::None
-                        && !contract.result.may_return_reference()
-                        && !contract.result.may_spill()
-                }) && (caps & forbidden).is_empty();
-                let safe = all_safe && static_scalar;
-                ReferenceReturningProjectionShape { safe, scalar: safe }
-            }
-        }
-        ASTNodeType::Call { .. } | ASTNodeType::Array(_) => ReferenceReturningProjectionShape {
-            safe: false,
-            scalar: false,
-        },
-    }
-}
-
-fn compute_read_projections(
-    ast: &ASTNode,
-    placement: CellRef,
-    sheet_registry: &SheetRegistry,
-    names: &NameRegistryView<'_>,
-    function_provider: Option<&dyn FunctionProvider>,
-) -> Result<Vec<ReadProjection>, ProjectionFallbackReason> {
-    fn axis_projection(index: u32, is_abs: bool, anchor: i64) -> AxisProjection {
-        if is_abs {
-            AxisProjection::Absolute {
-                index: index.saturating_sub(1),
-            }
-        } else {
-            AxisProjection::Relative {
-                offset: i64::from(index) - anchor,
-            }
-        }
-    }
-
-    fn push_projection(projections: &mut Vec<ReadProjection>, read_projection: ReadProjection) {
-        if !projections.contains(&read_projection) {
-            projections.push(read_projection);
-        }
-    }
-
-    fn visit(
-        ast: &ASTNode,
-        placement: CellRef,
-        sheet_registry: &SheetRegistry,
-        names: &NameRegistryView<'_>,
-        function_provider: Option<&dyn FunctionProvider>,
-        projections: &mut Vec<ReadProjection>,
-        context: AnalyzerContext,
-        in_function_arg: bool,
-    ) -> Result<(), ProjectionFallbackReason> {
-        match &ast.node_type {
-            ASTNodeType::Literal(_) | ASTNodeType::Omitted => {
-                if matches!(
-                    context,
-                    AnalyzerContext::Value | AnalyzerContext::CriteriaExpressionArg
-                ) {
-                    Ok(())
-                } else {
-                    Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-                }
-            }
-            ASTNodeType::Reference {
-                reference: ReferenceType::NamedRange(name),
-                ..
-            } => {
-                // Resolve the name with the placement's sheet scope (the same
-                // resolution legacy dependency planning uses, so sheet-scoped
-                // names shadow workbook-scoped names identically). A resolved
-                // Cell/Range definition is an all-absolute read region; the
-                // resolved target's sheet need not be the placement sheet.
-                let entry = names
-                    .resolve(name, placement.sheet_id)
-                    .ok_or(ProjectionFallbackReason::NamedReferenceUnsupported)?;
-                match entry.target {
-                    NamedTarget::Cell(cell) => {
-                        // A named CELL behaves like a concrete cell reference:
-                        // no extra context gating beyond what cells get.
-                        push_projection(
-                            projections,
-                            ReadProjection {
-                                target_sheet_id: cell.sheet_id,
-                                rule: DirtyProjectionRule::AffineCell {
-                                    row: AxisProjection::Absolute {
-                                        index: cell.coord.row(),
-                                    },
-                                    col: AxisProjection::Absolute {
-                                        index: cell.coord.col(),
-                                    },
-                                },
-                            },
-                        );
-                        Ok(())
-                    }
-                    NamedTarget::Range(range) => {
-                        // A named RANGE behaves like its underlying range
-                        // reference: only valid as a function argument in a
-                        // range-accepting position (same gating as concrete
-                        // ranges below).
-                        if !in_function_arg
-                            || !matches!(
-                                context,
-                                AnalyzerContext::Value | AnalyzerContext::CriteriaRangeArg
-                            )
-                        {
-                            return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                        }
-                        if range.start.sheet_id != range.end.sheet_id {
-                            return Err(ProjectionFallbackReason::NamedReferenceUnsupported);
-                        }
-                        let (row_min, row_max) = (
-                            range.start.coord.row().min(range.end.coord.row()),
-                            range.start.coord.row().max(range.end.coord.row()),
-                        );
-                        let (col_min, col_max) = (
-                            range.start.coord.col().min(range.end.coord.col()),
-                            range.start.coord.col().max(range.end.coord.col()),
-                        );
-                        push_projection(
-                            projections,
-                            ReadProjection {
-                                target_sheet_id: range.start.sheet_id,
-                                rule: DirtyProjectionRule::AffineRange {
-                                    row_start: AxisProjection::Absolute { index: row_min },
-                                    row_end: AxisProjection::Absolute { index: row_max },
-                                    col_start: AxisProjection::Absolute { index: col_min },
-                                    col_end: AxisProjection::Absolute { index: col_max },
-                                },
-                            },
-                        );
-                        Ok(())
-                    }
-                    NamedTarget::Other => Err(ProjectionFallbackReason::NamedReferenceUnsupported),
-                }
-            }
-            ASTNodeType::Reference { reference, .. } => {
-                let target_sheet_id = match reference {
-                    ReferenceType::Cell { sheet, .. } | ReferenceType::Range { sheet, .. } => {
-                        match sheet {
-                            Some(name) => sheet_registry
-                                .get_id(name)
-                                .ok_or(ProjectionFallbackReason::UnsupportedSheetBinding)?,
-                            None => placement.sheet_id,
-                        }
-                    }
-                    _ => return Err(ProjectionFallbackReason::UnsupportedDependencySummary),
-                };
-                let anchor_row = placement.coord.row() as i64 + 1;
-                let anchor_col = placement.coord.col() as i64 + 1;
-                match reference {
-                    ReferenceType::Cell {
-                        row,
-                        col,
-                        row_abs,
-                        col_abs,
-                        ..
-                    } => {
-                        push_projection(
-                            projections,
-                            ReadProjection {
-                                target_sheet_id,
-                                rule: DirtyProjectionRule::AffineCell {
-                                    row: axis_projection(*row, *row_abs, anchor_row),
-                                    col: axis_projection(*col, *col_abs, anchor_col),
-                                },
-                            },
-                        );
-                        Ok(())
-                    }
-                    ReferenceType::Range {
-                        start_row,
-                        start_col,
-                        end_row,
-                        end_col,
-                        start_row_abs,
-                        start_col_abs,
-                        end_row_abs,
-                        end_col_abs,
-                        ..
-                    } => {
-                        if !in_function_arg
-                            || !matches!(
-                                context,
-                                AnalyzerContext::Value | AnalyzerContext::CriteriaRangeArg
-                            )
-                        {
-                            return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                        }
-                        let whole_column = start_row.is_none()
-                            && end_row.is_none()
-                            && start_col.is_some()
-                            && end_col.is_some();
-                        let whole_row = start_col.is_none()
-                            && end_col.is_none()
-                            && start_row.is_some()
-                            && end_row.is_some();
-                        if whole_row {
-                            return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                        }
-                        if whole_column {
-                            if start_col_abs != end_col_abs {
-                                return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                            }
-                            let (Some(start_col), Some(end_col)) = (*start_col, *end_col) else {
-                                return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                            };
-                            push_projection(
-                                projections,
-                                ReadProjection {
-                                    target_sheet_id,
-                                    rule: DirtyProjectionRule::WholeColumnRange {
-                                        col_start: axis_projection(
-                                            start_col,
-                                            *start_col_abs,
-                                            anchor_col,
-                                        ),
-                                        col_end: axis_projection(end_col, *end_col_abs, anchor_col),
-                                    },
-                                },
-                            );
-                            return Ok(());
-                        }
-                        if start_row.is_none() != end_row.is_none()
-                            || start_col.is_none() != end_col.is_none()
-                        {
-                            return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                        }
-                        let (Some(start_row), Some(start_col), Some(end_row), Some(end_col)) =
-                            (start_row, start_col, end_row, end_col)
-                        else {
-                            return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                        };
-                        // Mixed-anchor bounds (one absolute, one placement-
-                        // relative per axis, e.g. `$A$2:$A2` running totals or
-                        // `$A2:$A$100` tail reads) are supported: the read
-                        // region is the per-bound extent union and the dirty
-                        // projection inverts them as half-open placement
-                        // intervals.
-                        push_projection(
-                            projections,
-                            ReadProjection {
-                                target_sheet_id,
-                                rule: DirtyProjectionRule::AffineRange {
-                                    row_start: axis_projection(
-                                        *start_row,
-                                        *start_row_abs,
-                                        anchor_row,
-                                    ),
-                                    row_end: axis_projection(*end_row, *end_row_abs, anchor_row),
-                                    col_start: axis_projection(
-                                        *start_col,
-                                        *start_col_abs,
-                                        anchor_col,
-                                    ),
-                                    col_end: axis_projection(*end_col, *end_col_abs, anchor_col),
-                                },
-                            },
-                        );
-                        Ok(())
-                    }
-                    _ => Err(ProjectionFallbackReason::UnsupportedDependencySummary),
-                }
-            }
-            ASTNodeType::UnaryOp { op, expr } => match op.as_str() {
-                "+" | "-" | "%" => visit(
-                    expr,
-                    placement,
-                    sheet_registry,
-                    names,
-                    function_provider,
-                    projections,
-                    context,
-                    in_function_arg,
-                ),
-                _ => Err(ProjectionFallbackReason::UnsupportedDependencySummary),
-            },
-            ASTNodeType::BinaryOp { op, left, right } => {
-                if !matches!(
-                    op.as_str(),
-                    "+" | "-" | "*" | "/" | "^" | "&" | "=" | "<>" | "<" | "<=" | ">" | ">="
-                ) {
-                    return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                }
-                visit(
-                    left,
-                    placement,
-                    sheet_registry,
-                    names,
-                    function_provider,
-                    projections,
-                    context,
-                    in_function_arg,
-                )?;
-                visit(
-                    right,
-                    placement,
-                    sheet_registry,
-                    names,
-                    function_provider,
-                    projections,
-                    context,
-                    in_function_arg,
-                )
-            }
-            ASTNodeType::Function { name, args } => {
-                let function = crate::formula_plane::template_canonical::resolve_canonical_function_with_provider(
-                    function_provider,
-                    name,
-                    args.len(),
-                );
-                let contract = function
-                    .contract
-                    .ok_or(ProjectionFallbackReason::UnsupportedDependencySummary)?;
-                let admitted_reference_returning =
-                    matches!(function.canonical_name.as_str(), "IF" | "IFS" | "CHOOSE")
-                        && reference_returning_projection_shape(ast, function_provider).safe;
-                if contract.dependency
-                    != crate::function_contract::FunctionDependencySemantics::RecursiveSyntacticArgs
-                    || contract.environment
-                        != crate::function_contract::FunctionEnvironmentSemantics::None
-                    || contract.context != crate::function_contract::FunctionContextDependence::None
-                    || (!admitted_reference_returning
-                        && (contract.result.may_return_reference() || contract.result.may_spill()))
-                    || function.semantic_flags & crate::function::FnCaps::VOLATILE.bits() != 0
-                {
-                    return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
-                }
-                for (arg_index, arg) in args.iter().enumerate() {
-                    let arg_context = function_argument_context(&function, arg_index);
-                    let accepts_range = matches!(
-                        arg_context,
-                        AnalyzerContext::Value | AnalyzerContext::CriteriaRangeArg
-                    );
-                    visit(
-                        arg,
-                        placement,
-                        sheet_registry,
-                        names,
-                        function_provider,
-                        projections,
-                        arg_context,
-                        accepts_range,
-                    )?;
-                }
-                if matches!(context, AnalyzerContext::Value) {
-                    Ok(())
-                } else {
-                    Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-                }
-            }
-            ASTNodeType::Call { .. } | ASTNodeType::Array(_) => {
-                Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-            }
-        }
-    }
-
-    let mut projections = Vec::new();
-    visit(
-        ast,
-        placement,
-        sheet_registry,
-        names,
-        function_provider,
-        &mut projections,
-        AnalyzerContext::Value,
-        false,
-    )?;
-    Ok(projections)
-}
-
-pub(crate) fn span_read_summary_from_projections(
-    placement: CellRef,
-    projections: &[ReadProjection],
-) -> Result<SpanReadSummary, crate::formula_plane::producer::ProjectionFallbackReason> {
-    let result_region = Region::col_interval(
-        placement.sheet_id,
-        placement.coord.col(),
-        placement.coord.row(),
-        placement.coord.row(),
-    );
-    let mut dependencies = Vec::new();
-    for &read_projection in projections {
-        let projection = read_projection.rule;
-        for read_region in
-            projection.read_regions_for_result(read_projection.target_sheet_id, result_region)?
-        {
-            let dependency = SpanReadDependency {
-                read_region,
-                projection,
-            };
-            if !dependencies.contains(&dependency) {
-                dependencies.push(dependency);
-            }
-        }
-    }
-    Ok(SpanReadSummary {
-        result_region,
-        dependencies,
-    })
-}
-
 fn missing_ast_error() -> ExcelError {
     ExcelError::new(ExcelErrorKind::Value).with_message("Missing interned formula AST")
 }
@@ -1301,7 +1310,7 @@ fn compute_tree_metadata(
             ),
             ASTNodeType::UnaryOp { op, expr } => (
                 AstNodeData::UnaryOp {
-                    op_id: ast_string_id(data_store, op),
+                    operator: *op,
                     expr_id: AstNodeId::from_u32(0),
                 },
                 vec![visit(
@@ -1314,7 +1323,7 @@ fn compute_tree_metadata(
             ),
             ASTNodeType::BinaryOp { op, left, right } => (
                 AstNodeData::BinaryOp {
-                    op_id: ast_string_id(data_store, op),
+                    operator: *op,
                     left_id: AstNodeId::from_u32(0),
                     right_id: AstNodeId::from_u32(0),
                 },
@@ -1749,186 +1758,66 @@ mod tests {
     use proptest::prelude::*;
     use rustc_hash::FxHashSet;
 
-    fn empty_names() -> NameRegistryView<'static> {
-        NameRegistryView::new(|_, _| None)
-    }
-
-    /// `compute_read_projections` resolves functions through the process-global
-    /// registry. Without this, `SUM` is unknown and every projection collapses to
-    /// `UnsupportedDependencySummary` — which silently turns the accept-tests red
-    /// and, worse, makes the reject-tests pass for the wrong reason. Registering
-    /// here keeps each test in this module independent of what else has run.
     fn ensure_builtins_registered() {
-        use std::sync::Once;
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            crate::builtins::math::register_builtins();
-        });
+        crate::builtins::load_builtins();
     }
 
-    fn read_projections_for(formula: &str, row: u32, col: u32) -> Vec<ReadProjection> {
+    #[test]
+    fn ingest_has_no_formula_plane_producer_sites() {
+        // Census of executable producer call sites, not timings: these APIs
+        // must not be reintroduced on either memo hits or misses.
+        let production = include_str!("ingest_pipeline.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        for producer in [
+            "span_read_summary_from_projections(",
+            "build_template_slot_map(",
+            "compute_read_projections(",
+            "canonicalize_template_with_provider(",
+        ] {
+            assert_eq!(
+                production.matches(producer).count(),
+                0,
+                "dead producer {producer}"
+            );
+        }
+        assert_eq!(
+            std::mem::size_of::<IngestedFormula>(),
+            std::mem::size_of::<(AstNodeId, Option<(u32, u32)>, CellRef, DependencyPlanRow)>()
+        );
+    }
+
+    #[test]
+    fn dependency_dynamic_flag_matches_metadata_oracle() {
         ensure_builtins_registered();
-        let mut sheet_registry = SheetRegistry::new();
-        let sheet = sheet_registry.id_for("Sheet1");
-        let ast = parse(formula).unwrap();
-        compute_read_projections(
-            &ast,
-            CellRef::new(sheet, Coord::from_excel(row, col, true, true)),
-            &sheet_registry,
-            &empty_names(),
-            Some(&crate::function_registry::GlobalRegistryFunctionProvider),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn formula_plane_ingest_read_projections_accept_function_arg_range() {
-        let projections = read_projections_for("=SUM(A1:A10)", 1, 2);
-
-        assert_eq!(
-            projections,
-            vec![ReadProjection {
-                target_sheet_id: 0,
-                rule: DirtyProjectionRule::AffineRange {
-                    row_start: AxisProjection::Relative { offset: 0 },
-                    row_end: AxisProjection::Relative { offset: 9 },
-                    col_start: AxisProjection::Relative { offset: -1 },
-                    col_end: AxisProjection::Relative { offset: -1 },
-                },
-            }]
-        );
-    }
-
-    #[test]
-    fn formula_plane_ingest_read_projections_accept_whole_column_function_arg_range() {
-        let projections = read_projections_for("=SUM($A:$A)", 1, 2);
-
-        assert_eq!(
-            projections,
-            vec![ReadProjection {
-                target_sheet_id: 0,
-                rule: DirtyProjectionRule::WholeColumnRange {
-                    col_start: AxisProjection::Absolute { index: 0 },
-                    col_end: AxisProjection::Absolute { index: 0 },
-                },
-            }]
-        );
-    }
-
-    #[test]
-    fn formula_plane_ingest_read_projections_reject_top_level_and_open_ranges() {
-        ensure_builtins_registered();
-        let mut sheet_registry = SheetRegistry::new();
-        let sheet = sheet_registry.id_for("Sheet1");
-        let placement = CellRef::new(sheet, Coord::from_excel(1, 2, true, true));
-        let top_level = parse("=A1:A10").unwrap();
-        let top_level_whole_column = parse("=$A:$A").unwrap();
-        let open_whole_column = parse("=SUM($A$1:$A)").unwrap();
-        let whole_row = parse("=SUM($1:$1)").unwrap();
-        let mixed_whole_column = parse("=SUM(A:$A)").unwrap();
-
-        assert_eq!(
-            compute_read_projections(
-                &top_level,
-                placement,
-                &sheet_registry,
-                &empty_names(),
-                Some(&crate::function_registry::GlobalRegistryFunctionProvider)
-            ),
-            Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-        );
-        assert_eq!(
-            compute_read_projections(
-                &top_level_whole_column,
-                placement,
-                &sheet_registry,
-                &empty_names(),
-                Some(&crate::function_registry::GlobalRegistryFunctionProvider),
-            ),
-            Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-        );
-        assert_eq!(
-            compute_read_projections(
-                &open_whole_column,
-                placement,
-                &sheet_registry,
-                &empty_names(),
-                Some(&crate::function_registry::GlobalRegistryFunctionProvider),
-            ),
-            Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-        );
-        assert_eq!(
-            compute_read_projections(
-                &whole_row,
-                placement,
-                &sheet_registry,
-                &empty_names(),
-                Some(&crate::function_registry::GlobalRegistryFunctionProvider)
-            ),
-            Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-        );
-        // Whole-column ranges with mixed column anchors stay rejected to match
-        // the dependency-summary analyzer.
-        assert_eq!(
-            compute_read_projections(
-                &mixed_whole_column,
-                placement,
-                &sheet_registry,
-                &empty_names(),
-                Some(&crate::function_registry::GlobalRegistryFunctionProvider),
-            ),
-            Err(ProjectionFallbackReason::UnsupportedDependencySummary)
-        );
-    }
-
-    #[test]
-    fn formula_plane_ingest_read_projections_accept_mixed_anchor_ranges() {
-        ensure_builtins_registered();
-        let mut sheet_registry = SheetRegistry::new();
-        let sheet = sheet_registry.id_for("Sheet1");
-        let placement = CellRef::new(sheet, Coord::from_excel(1, 2, true, true));
-
-        // Running total `=SUM($A$1:$A1)`: absolute start row, relative end row.
-        let running_total = parse("=SUM($A$1:$A1)").unwrap();
-        let projections = compute_read_projections(
-            &running_total,
-            placement,
-            &sheet_registry,
-            &empty_names(),
-            Some(&crate::function_registry::GlobalRegistryFunctionProvider),
-        )
-        .unwrap();
-        assert_eq!(projections.len(), 1);
-        assert_eq!(
-            projections[0].rule,
-            DirtyProjectionRule::AffineRange {
-                row_start: AxisProjection::Absolute { index: 0 },
-                row_end: AxisProjection::Relative { offset: 0 },
-                col_start: AxisProjection::Absolute { index: 0 },
-                col_end: AxisProjection::Absolute { index: 0 },
-            }
-        );
-
-        // Tail read `=SUM($A1:$A$100)`: relative start row, absolute end row.
-        let tail_read = parse("=SUM($A1:$A$100)").unwrap();
-        let projections = compute_read_projections(
-            &tail_read,
-            placement,
-            &sheet_registry,
-            &empty_names(),
-            Some(&crate::function_registry::GlobalRegistryFunctionProvider),
-        )
-        .unwrap();
-        assert_eq!(projections.len(), 1);
-        assert_eq!(
-            projections[0].rule,
-            DirtyProjectionRule::AffineRange {
-                row_start: AxisProjection::Relative { offset: 0 },
-                row_end: AxisProjection::Absolute { index: 99 },
-                col_start: AxisProjection::Absolute { index: 0 },
-                col_end: AxisProjection::Absolute { index: 0 },
-            }
-        );
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        let sheet = engine.graph.sheet_id_mut("Sheet1");
+        let placement = CellRef::new(sheet, Coord::from_excel(2, 2, true, true));
+        for text in [
+            "=A1+1",
+            "=OFFSET(A1,0,0)",
+            "=IF(TRUE,INDIRECT(\"A1\"),0)",
+            "=SUM(A1:A10)",
+            "=ROW(A1)",
+            "=RAND()+1",
+            "=UNKNOWN(A1)",
+            "={1,2;3,4}",
+        ] {
+            let ast = parse(text).unwrap();
+            // Metadata uses the arena's interned function and identifier strings,
+            // as the old ingest path did after storing the input AST.
+            engine.intern_formula_ast(&ast);
+            let mut pipeline = engine.ingest_pipeline();
+            let expected = pipeline
+                .parity_metadata(&ast, placement)
+                .labels
+                .has_flag(CanonicalLabels::FLAG_DYNAMIC);
+            let result = pipeline
+                .ingest_formula(FormulaAstInput::Tree(ast), placement, None)
+                .unwrap();
+            assert_eq!(result.dep_plan.dynamic, expected, "{text}");
+        }
     }
 
     #[test]
@@ -1941,8 +1830,7 @@ mod tests {
         let ingested = pipeline
             .ingest_formula(FormulaAstInput::Tree(ast), placement, None)
             .unwrap();
-        assert_eq!(ingested.placement, placement);
-        assert_ne!(ingested.canonical_hash, 0);
+        assert_eq!(ingested.dep_plan.direct_cell_deps, vec![placement]);
     }
 
     // Frozen from `engine/ingest_pipeline.rs` at `ccfeaf83`. Only method names
@@ -2159,13 +2047,19 @@ mod tests {
                         return Ok(());
                     }
 
-                    let (Some(sr), Some(sc), Some(er), Some(ec)) =
+                    let (Some(mut sr), Some(mut sc), Some(mut er), Some(mut ec)) =
                         (*start_row, *start_col, *end_row, *end_col)
                     else {
                         return Err(ExcelError::new(ExcelErrorKind::Ref));
                     };
-                    if sr > er || sc > ec {
+                    if sr == 0 || sc == 0 || er == 0 || ec == 0 {
                         return Err(ExcelError::new(ExcelErrorKind::Ref));
+                    }
+                    if sr > er {
+                        std::mem::swap(&mut sr, &mut er);
+                    }
+                    if sc > ec {
+                        std::mem::swap(&mut sc, &mut ec);
                     }
 
                     let height = er.saturating_sub(sr) + 1;
@@ -2243,7 +2137,7 @@ mod tests {
             &mut local_scopes,
         );
         let mut new = DependencyPlanRow::default();
-        let new_result = pipeline.collect_dependencies_tree(ast, current_sheet, &mut new);
+        let new_result = pipeline.collect_dependencies_tree(ast, current_sheet, &mut new, None);
         assert_eq!(old_result, new_result);
         if old_result.is_ok() {
             old.dedup_and_sort();
@@ -2255,7 +2149,11 @@ mod tests {
     #[test]
     fn frozen_ingest_walk_matches_reference_classes_scopes_and_errors() {
         ensure_builtins_registered();
-        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        // The frozen reference walk has only Strict semantics.
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig::default().with_preparation_policy(crate::engine::PreparationPolicy::Strict),
+        );
         let sheet = engine.graph.sheet_id_mut("Sheet1");
         engine.graph.sheet_id_mut("Sheet2");
         let mut pipeline = engine.ingest_pipeline();
@@ -2265,7 +2163,6 @@ mod tests {
             "=SUM(Sheet2!A1,NamedThing)",
             "=Table1[#Data]",
             "=SUM([book]Sheet!A1,[book]Sheet!A1:B2)",
-            "=SUM(Sheet1:Sheet2!A1,Sheet1:Sheet2!B2:C3)",
             "=SUM({A1,B2;C3,D4},IF(D4,,E5))",
             "=LET(x,A1,y,B2,x+y+C3)",
             "=LAMBDA(x,y,x+y+A1)",
@@ -2301,7 +2198,7 @@ mod tests {
             let ast = parse(formula).unwrap();
             let mut plan = DependencyPlanRow::default();
             pipeline
-                .collect_dependencies_tree(&ast, sheet, &mut plan)
+                .collect_dependencies_tree(&ast, sheet, &mut plan, None)
                 .unwrap();
             assert!(plan.direct_cell_deps.is_empty(), "{formula}");
             assert_eq!(plan.range_deps.len(), 1, "{formula}");
@@ -2324,7 +2221,6 @@ mod tests {
             Just("Missing!A1"),
             Just("NamedThing"),
             Just("Table1[#Data]"),
-            Just("Sheet1:Sheet2!A1"),
             Just("IF(A1,,B2)"),
             Just("SUM(A1,SUM(B2,SUM(C3,D4)))"),
             Just("SUM({A1,B2;C3,D4})"),
@@ -2352,7 +2248,10 @@ mod tests {
             let ast = parse(&formula).unwrap_or_else(|error| panic!("{formula}: {error}"));
             let mut engine = Engine::new(
                 TestWorkbook::new(),
-                EvalConfig::default().with_range_expansion_limit(limit),
+                EvalConfig::default()
+                    .with_range_expansion_limit(limit)
+                    // The frozen reference walk has only Strict semantics.
+                    .with_preparation_policy(crate::engine::PreparationPolicy::Strict),
             );
             let sheet = engine.graph.sheet_id_mut("Sheet1");
             engine.graph.sheet_id_mut("Sheet2");

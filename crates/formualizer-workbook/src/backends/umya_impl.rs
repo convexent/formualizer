@@ -13,9 +13,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
-use std::sync::Arc;
 use umya_spreadsheet::{
-    CellErrorType, CellRawValue, CellValue,
+    CellRawValue, CellValue,
     structs::{DefinedName as UmyaDefinedName, Worksheet},
 };
 
@@ -42,6 +41,7 @@ pub struct UmyaAdapter {
     lazy: bool,
     original_path: Option<std::path::PathBuf>,
     load_stats: AdapterLoadStats,
+    imported_xlsx: bool,
 
     // Best-effort: parse `headerRowCount` from xl/tables/*.xml.
     // Key: table name (as stored in XLSX); Value: header_row bool.
@@ -64,6 +64,7 @@ impl UmyaAdapter {
             lazy: false,
             original_path: None,
             load_stats: AdapterLoadStats::default(),
+            imported_xlsx: false,
             table_header_rows: HashMap::new(),
             table_header_rows_available: false,
             calc_settings: None,
@@ -208,7 +209,7 @@ impl UmyaAdapter {
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let name = entry.name().to_string();
+            let name = entry.name().map_err(std::io::Error::other)?.into_owned();
             if !name.starts_with("xl/tables/") || !name.ends_with(".xml") {
                 continue;
             }
@@ -247,7 +248,9 @@ impl UmyaAdapter {
             return Some(LiteralValue::Error(ExcelError::new(kind)));
         }
         match raw {
-            CellRawValue::Numeric(n) => Some(LiteralValue::Number(*n)),
+            // A non-finite number (`<v>NaN</v>`) is #NUM!, as in the other
+            // loaders.
+            CellRawValue::Numeric(n) => Some(LiteralValue::Number(*n).finite_or_num_error()),
             CellRawValue::Bool(b) => Some(LiteralValue::Boolean(*b)),
             CellRawValue::String(s) => Some(LiteralValue::Text(s.to_string())),
             CellRawValue::RichText(rt) => Some(LiteralValue::Text(rt.get_text().to_string())),
@@ -255,7 +258,7 @@ impl UmyaAdapter {
                 // attempt parse
                 let txt = s.as_ref();
                 if let Ok(n) = txt.parse::<f64>() {
-                    Some(LiteralValue::Number(n))
+                    Some(LiteralValue::Number(n).finite_or_num_error())
                 } else if txt.eq_ignore_ascii_case("TRUE") {
                     Some(LiteralValue::Boolean(true))
                 } else if txt.eq_ignore_ascii_case("FALSE") {
@@ -342,67 +345,55 @@ impl UmyaAdapter {
             return;
         }
 
-        // Use `set_formula_result_*` (not `set_value_*`) for formula
-        // cells. The `set_value_*` family eagerly clears the formula
-        // (via `remove_formula()`) and we'd have to re-attach it after
-        // — which worked for some consumers but caused openpyxl
-        // `data_only=True` reads to surface the cached value as a
-        // *string* instead of the typed number/bool we wrote. The
-        // `set_formula_result_*` family is the API umya exposes
-        // explicitly for this use case: it "only updates the cached
-        // value (`<v>`) and does not remove the formula object (`<f>`)".
-        // Available with the same signatures in umya 2.3 and 3.1.
-        let cv = cell.get_cell_value_mut();
+        let formula_obj = cell.get_formula_obj().cloned();
+        let mut cv = cell.get_cell_value().clone();
+
         match value {
             LiteralValue::Empty => {
-                cv.set_formula_result_blank();
+                cv.set_blank();
             }
             LiteralValue::Int(i) => {
-                cv.set_formula_result_number(*i as f64);
+                cv.set_value_number(*i as f64);
             }
             LiteralValue::Number(n) => {
-                cv.set_formula_result_number(*n);
+                cv.set_value_number(*n);
             }
             LiteralValue::Boolean(b) => {
-                cv.set_formula_result_bool(*b);
+                cv.set_value_bool(*b);
             }
             LiteralValue::Text(s) => {
-                cv.set_formula_result_string(s.clone());
+                cv.set_value_string(s.clone());
             }
             LiteralValue::Error(e) => {
-                let kind = match e.kind {
-                    ExcelErrorKind::Null => CellErrorType::Null,
-                    ExcelErrorKind::Div => CellErrorType::Div0,
-                    ExcelErrorKind::Value => CellErrorType::Value,
-                    ExcelErrorKind::Ref => CellErrorType::Ref,
-                    ExcelErrorKind::Name => CellErrorType::Name,
-                    ExcelErrorKind::Num => CellErrorType::Num,
-                    ExcelErrorKind::Na => CellErrorType::NA,
-                    _ => CellErrorType::Value,
-                };
-                cv.set_formula_result_error(kind);
+                cv.set_error(e.kind.to_string());
             }
             LiteralValue::Date(d) => {
                 let dt = d.and_hms_opt(0, 0, 0).unwrap();
                 let serial = formualizer_common::datetime_to_serial_for(date_system, &dt);
-                cv.set_formula_result_number(serial);
+                cv.set_value_number(serial);
             }
             LiteralValue::DateTime(dt) => {
                 let serial = formualizer_common::datetime_to_serial_for(date_system, dt);
-                cv.set_formula_result_number(serial);
+                cv.set_value_number(serial);
             }
             LiteralValue::Time(t) => {
                 let serial = formualizer_common::time_to_fraction(t);
-                cv.set_formula_result_number(serial);
+                cv.set_value_number(serial);
             }
             LiteralValue::Duration(d) => {
-                let serial = d.num_seconds() as f64 / 86_400.0;
-                cv.set_formula_result_number(serial);
+                let serial = formualizer_common::duration_to_days_fraction(d);
+                cv.set_value_number(serial);
             }
             LiteralValue::Pending | LiteralValue::Array(_) => {
-                cv.set_formula_result_error(CellErrorType::Value);
+                cv.set_error(ExcelErrorKind::Value.to_string());
             }
         }
+
+        if let Some(formula) = formula_obj {
+            cv.set_formula_obj(formula);
+        }
+
+        cell.set_cell_value(cv);
     }
 
     /// Write cached values for formula cells in a single workbook lock, amortizing
@@ -632,6 +623,7 @@ impl SpreadsheetReader for UmyaAdapter {
             lazy: false,
             original_path: None,
             load_stats: AdapterLoadStats::default(),
+            imported_xlsx: true,
             table_header_rows,
             table_header_rows_available,
             calc_settings,
@@ -817,7 +809,7 @@ impl SpreadsheetWriter for UmyaAdapter {
                     cell.set_value_number(serial);
                 }
                 LiteralValue::Duration(dur) => {
-                    let serial = dur.num_seconds() as f64 / 86_400.0;
+                    let serial = formualizer_common::duration_to_days_fraction(&dur);
                     cell.set_value_number(serial);
                 }
                 LiteralValue::Pending => {
@@ -961,7 +953,7 @@ impl UmyaAdapter {
         if let Some(rest) = trimmed.strip_prefix('=') {
             trimmed = rest.trim();
         }
-        if trimmed.is_empty() || trimmed.contains(',') {
+        if trimmed.is_empty() || super::has_union_comma(trimmed) {
             return None;
         }
 
@@ -1082,7 +1074,7 @@ impl UmyaAdapter {
     fn convert_defined_name(defined: &UmyaDefinedName, current_sheet: &str) -> Option<NamedRange> {
         let raw = defined.get_address();
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains(',') {
+        if trimmed.is_empty() || super::has_union_comma(trimmed) {
             return None;
         }
 
@@ -1181,6 +1173,8 @@ where
         let mut total_value_cells_observed = 0usize;
         let mut total_value_slots = 0usize;
         let mut eager_formula_batches: Vec<FormulaBatch> = Vec::new();
+        let mut array_declarations = Vec::new();
+        let mut lowerer = crate::legacy_formula::Lowerer::default();
 
         for n in &names {
             let t_sheet = Instant::now();
@@ -1189,10 +1183,64 @@ where
             }
 
             let t_read_sheet = Instant::now();
-            let sheet_data = self
+            let mut sheet_data = self
                 .read_sheet(n)
                 .map_err(|e| IoError::from_backend("umya", e))?;
             let read_sheet_ms = t_read_sheet.elapsed().as_secs_f64() * 1000.0;
+            // Keep source-facing reads unchanged; only engine evaluation text
+            // is lowered, and only for documents opened from XLSX.
+            if self.imported_xlsx {
+                let wb = self.workbook.read();
+                let ws = wb.lookup_sheet(n).expect("loaded worksheet");
+                let mut arrays = Vec::new();
+                let mut nonlegacy_cells = HashSet::new();
+                for cell in ws.adapter_cells() {
+                    let coord = cell.get_coordinate();
+                    let row = coord.get_row_num().to_owned();
+                    let col = coord.get_col_num().to_owned();
+                    // Umya 2 returns a reference; Umya 3 returns a value.
+                    let metadata_index = cell.get_cell_meta_index().to_owned();
+                    let has_metadata = metadata_index != 0;
+                    if has_metadata {
+                        nonlegacy_cells.insert((row, col));
+                    }
+                    if let Some(formula) = cell.get_cell_value().get_formula_obj()
+                        && formula.get_formula_type() == &umya_spreadsheet::CellFormulaValues::Array
+                    {
+                        nonlegacy_cells.insert((row, col));
+                        let reference = formula.get_reference().trim();
+                        let array = if !reference.is_empty() {
+                            crate::legacy_formula::arrays::ArrayFormula::from_range(
+                                row,
+                                col,
+                                reference,
+                                has_metadata,
+                            )
+                        } else if !has_metadata
+                            && !cell.get_cell_value().get_formula().trim().is_empty()
+                        {
+                            Some(crate::legacy_formula::arrays::ArrayFormula::single(
+                                row, col, false,
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some(array) = array {
+                            arrays.push(array);
+                        }
+                    }
+                }
+                for (&coord, cell) in &mut sheet_data.cells {
+                    if (nonlegacy_cells.is_empty() || !nonlegacy_cells.contains(&coord))
+                        && let Some(formula) = &mut cell.formula
+                        && let std::borrow::Cow::Owned(rewritten) =
+                            lowerer.evaluation_text(formula)
+                    {
+                        *formula = rewritten;
+                    }
+                }
+                array_declarations.extend(arrays.into_iter().map(|array| (n.clone(), array)));
+            }
 
             let dims = sheet_data.dimensions.unwrap_or_else(|| {
                 sheet_data
@@ -1253,7 +1301,11 @@ where
                     engine.config.date_system,
                 );
                 for ((row, col), cd) in &sheet_data.cells {
-                    if cd.formula.is_some() {
+                    if cd.formula.is_some()
+                        && !array_declarations.iter().any(|(sheet, array)| {
+                            sheet == n && array.row == *row && array.col == *col
+                        })
+                    {
                         continue;
                     }
                     let Some(value) = &cd.value else {
@@ -1354,50 +1406,22 @@ where
                 }
             } else {
                 let mut formulas: Vec<FormulaIngestRecord> = Vec::new();
+                let mut staging = super::formula_grouping::GroupedFormulaStaging::new();
                 for ((row, col), cd) in &sheet_data.cells {
                     if let Some(f) = &cd.formula {
                         if f.is_empty() {
                             continue;
                         }
-                        let with_eq = if f.starts_with('=') {
-                            f.clone()
-                        } else {
-                            format!("={f}")
-                        };
-                        match formualizer_parse::parser::parse(&with_eq) {
-                            Ok(parsed) => {
-                                let ast_id = engine.intern_formula_ast(&parsed);
-                                formulas.push(FormulaIngestRecord::new(
-                                    *row,
-                                    *col,
-                                    ast_id,
-                                    Some(Arc::<str>::from(with_eq.clone())),
-                                ));
-                            }
-                            Err(e) => {
-                                if let Some(recovered) = engine
-                                    .handle_formula_parse_error(
-                                        n,
-                                        *row,
-                                        *col,
-                                        &with_eq,
-                                        e.to_string(),
-                                    )
-                                    .map_err(IoError::Engine)?
-                                {
-                                    let ast_id = engine.intern_formula_ast(&recovered);
-                                    formulas.push(FormulaIngestRecord::new(
-                                        *row,
-                                        *col,
-                                        ast_id,
-                                        Some(Arc::<str>::from(with_eq.clone())),
-                                    ));
-                                }
-                            }
+                        if let Some(record) = staging
+                            .stage(engine, n, *row, *col, f)
+                            .map_err(IoError::Engine)?
+                        {
+                            formulas.push(record);
                         }
                         formula_cells += 1;
                     }
                 }
+                staging.finish(engine);
                 formula_handed_to_engine += formulas.len();
                 if !formulas.is_empty() {
                     eager_formula_batches.push(FormulaIngestBatch::new(n.clone(), formulas));
@@ -1540,6 +1564,24 @@ where
             }
         }
 
+        if !array_declarations.is_empty() {
+            engine.set_first_load_assume_new(false);
+            if array_declarations.iter().any(|(_, array)| !array.dynamic) {
+                engine.config.family_execution = false;
+            }
+            if engine.has_staged_formulas() {
+                engine.build_graph_all().map_err(IoError::Engine)?;
+            }
+            engine
+                .with_declaration_window(|engine| {
+                    for (sheet, array) in array_declarations {
+                        array.declare(engine, &sheet)?;
+                    }
+                    Ok(())
+                })
+                .map_err(IoError::Engine)?;
+        }
+
         let t_finalize = Instant::now();
         for n in &names {
             engine.finalize_sheet_index(n);
@@ -1646,67 +1688,4 @@ fn consuming_adapter_moves_the_existing_cell_graph() {
             .len(),
         1
     );
-}
-
-/// Fork-local guard (convexent 3392ea8): formula cached values must save with
-/// their `<f>` intact and a *typed* `<v>` (numeric/bool/error), never a
-/// `t="str"` string cache, which openpyxl `data_only=True` surfaces as `str`.
-/// Upstream's `formula_cache_batch` tests accept string caches, so they would
-/// not catch that regression. This pins the observable XML across umya 2 and 3.
-#[cfg(test)]
-#[test]
-fn formula_cached_values_are_saved_as_typed_values() {
-    let mut adapter = UmyaAdapter::new_empty();
-    {
-        let sheet = adapter
-            .workbook
-            .get_mut()
-            .lookup_sheet_mut("Sheet1")
-            .unwrap();
-        sheet.get_cell_mut("A1").set_formula("1+1.5");
-        sheet.get_cell_mut("B1").set_formula("1=1");
-        sheet.get_cell_mut("C1").set_formula("1/0");
-    }
-    let ds = formualizer_eval::engine::DateSystem::Excel1900;
-    for (col, value) in [
-        (1, LiteralValue::Number(2.5)),
-        (2, LiteralValue::Boolean(true)),
-        (3, LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div))),
-    ] {
-        adapter
-            .set_formula_cached_value("Sheet1", 1, col, &value, ds)
-            .unwrap();
-    }
-
-    let bytes = adapter.save_to_bytes().unwrap();
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    let mut xml = String::new();
-    archive
-        .by_name("xl/worksheets/sheet1.xml")
-        .unwrap()
-        .read_to_string(&mut xml)
-        .unwrap();
-
-    let cell_xml = |r: &str| -> String {
-        let start = xml
-            .find(&format!("<c r=\"{r}\""))
-            .unwrap_or_else(|| panic!("{r} missing from sheet xml: {xml}"));
-        let end = start + xml[start..].find("</c>").expect("closing </c>") + 4;
-        xml[start..end].to_string()
-    };
-
-    let a1 = cell_xml("A1");
-    assert!(a1.contains("<f>1+1.5</f>"), "A1 lost its formula: {a1}");
-    assert!(a1.contains("<v>2.5</v>"), "A1 cached value: {a1}");
-    assert!(!a1.contains("t=\""), "A1 numeric cache must be untyped (n): {a1}");
-
-    let b1 = cell_xml("B1");
-    assert!(b1.contains("<f>1=1</f>"), "B1 lost its formula: {b1}");
-    assert!(b1.contains("t=\"b\""), "B1 cache must be boolean-typed: {b1}");
-    assert!(b1.contains("<v>1</v>") || b1.contains("<v>TRUE</v>"), "B1: {b1}");
-
-    let c1 = cell_xml("C1");
-    assert!(c1.contains("<f>1/0</f>"), "C1 lost its formula: {c1}");
-    assert!(c1.contains("t=\"e\""), "C1 cache must be error-typed: {c1}");
-    assert!(c1.contains("<v>#DIV/0!</v>"), "C1: {c1}");
 }

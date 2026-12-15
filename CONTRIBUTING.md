@@ -36,6 +36,10 @@ cargo run -p xtask -- schema
 cargo run -p xtask -- schema --apply --allow-dirty
 ```
 
+`cargo run -p xtask -- ref` checks the generated function reference and evaluates every example. Edit argument signatures in `crates/xtask/function-signatures.txt` and worked examples in `crates/xtask/function-examples.txt`. Run `cargo run -p xtask -- ref --apply --allow-dirty` after any docs edit or change to an engine result. The command refreshes the pages, metadata and the content date manifest, which covers `docs/`, `docs-site/content/docs/`, the home page’s source files and `skills/formualizer-recalc/`. Even a typo fix in a guide makes the manifest stale, and the Rust workspace tests fail until it is refreshed. Include the generated files in the same change.
+
+From `docs-site/`, run `pnpm check:wasm-examples` to compare the generated examples with the published browser package. If the report changes, review it, run `pnpm check:wasm-examples --write`, then regenerate the reference from the repository root to update indexing metadata.
+
 For builtin doc comments:
 
 - Use template: `docs/architecture/builtin-doc-comment-template.md`
@@ -50,10 +54,9 @@ cargo test --workspace
 ### Public Rust API snapshots
 
 The published Rust crates have deterministic API snapshots under `public-api/`.
-Canonical generation requires Linux `x86_64-unknown-linux-gnu`; use the
-repository devcontainer or an equivalent Linux environment, not macOS or
-Windows output. Rustup, Python 3, and standard Linux utilities including
-`flock` are required.
+Canonical generation requires Linux `x86_64-unknown-linux-gnu`; use a Linux
+environment, not macOS or Windows output. Rustup, Python 3, Bash 4.2 or newer,
+and standard Linux utilities including `flock` are required.
 Install the pinned isolated tools, then run the same drift check as CI:
 
 ```bash

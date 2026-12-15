@@ -169,6 +169,113 @@ pub struct ScratchResourceBudget {
     pub spill_overlay_bytes: Option<u64>,
     /// Request scratch backing policy. Declarative until disk-backed scratch is activated.
     pub disk_scratch_policy: Option<DiskScratchPolicy>,
+    /// Most cells one range or array value may have when it is materialised
+    /// as a dense array (a range turned into an array value, an array
+    /// operator's result, a function that copies its input). Exceeding it
+    /// gives `#NUM!` before anything is allocated. Cells are counted after
+    /// whole-row and whole-column references are trimmed to the used region.
+    /// `None` means the default, 2^24 (16,777,216) cells, the bound the
+    /// generated-array functions (SEQUENCE, RANDARRAY, MAKEARRAY, ...) use.
+    pub materialized_array_cells: Option<u64>,
+    /// Most UTF-8 bytes of text one array may hold while an operator or a
+    /// function builds it (`"x"&A1:A9`, `REPT("x",B1:B9)`, `MAKEARRAY`, ...).
+    /// The cell budget alone does not bound memory: one cell may hold 32,767
+    /// characters. Exceeding it gives `#NUM!`; the array is refused as soon
+    /// as its text passes the budget, and before anything is allocated when
+    /// one value fills it. `None` means the default, 256 MiB.
+    pub materialized_array_text_bytes: Option<u64>,
+}
+
+/// Default for [`ScratchResourceBudget::materialized_array_cells`].
+pub(crate) const DEFAULT_MATERIALIZED_ARRAY_CELLS: u64 = 1 << 24;
+
+/// Default for [`ScratchResourceBudget::materialized_array_text_bytes`].
+pub(crate) const DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES: u64 = 256 << 20;
+
+/// The text one array under construction holds, charged against
+/// [`ScratchResourceBudget::materialized_array_text_bytes`] as its elements
+/// are produced. Only text is charged: every other value has a fixed size,
+/// which the cell budget already bounds.
+#[derive(Debug)]
+pub(crate) struct ArrayTextMeter {
+    used: u64,
+    budget: u64,
+}
+
+impl ArrayTextMeter {
+    #[inline]
+    pub(crate) fn new(budget: u64) -> Self {
+        Self { used: 0, budget }
+    }
+
+    /// Charges one element. `#NUM!` once the array's text exceeds the budget.
+    #[inline]
+    pub(crate) fn charge(
+        &mut self,
+        value: &formualizer_common::LiteralValue,
+    ) -> Result<(), ExcelError> {
+        match value {
+            formualizer_common::LiteralValue::Text(text) => self.charge_bytes(text.len() as u64, 1),
+            _ => Ok(()),
+        }
+    }
+
+    /// Charges `count` elements of `bytes` each, before any of them exists:
+    /// the check for a value that is repeated across an array (a scalar
+    /// operand of `&`, a pad value).
+    #[inline]
+    pub(crate) fn charge_bytes(&mut self, bytes: u64, count: u64) -> Result<(), ExcelError> {
+        self.used = self.used.saturating_add(bytes.saturating_mul(count));
+        if self.used > self.budget {
+            return Err(materialization_budget_error());
+        }
+        Ok(())
+    }
+}
+
+/// What one column of a materialised array costs, in cells, whatever its
+/// height. With the default budget this caps a one-row array at 131,072
+/// columns.
+pub(crate) const MATERIALIZED_COLUMN_OVERHEAD_CELLS: u64 = 128;
+
+/// Arrays no wider than a sheet (16,384 columns) are charged by cell count
+/// alone.
+pub(crate) const MATERIALIZED_UNCHARGED_COLS: usize = 16_384;
+
+/// `#NUM!` when a `rows x cols` dense array would exceed `budget` cells.
+/// Overflowing products fail closed. One multiply and one compare: call it
+/// once per materialisation, before allocating, never per cell.
+#[inline]
+pub(crate) fn materialized_cells_exceed(
+    rows: usize,
+    cols: usize,
+    budget: u64,
+) -> Option<ExcelError> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    // A dense array is stored by column, and a column costs about as much as
+    // `MATERIALIZED_COLUMN_OVERHEAD_CELLS` cells however short it is. Up to
+    // the grid's width that overhead is bounded (tens of MB); an array wider
+    // than the grid, which can only be an intermediate, is charged for at
+    // least that many rows per column (#621: a 1 x 1,048,576 array is 1M
+    // cells but gigabytes of column lanes).
+    let charged_rows = if cols > MATERIALIZED_UNCHARGED_COLS {
+        (rows as u64).max(MATERIALIZED_COLUMN_OVERHEAD_CELLS)
+    } else {
+        rows as u64
+    };
+    match charged_rows.checked_mul(cols as u64) {
+        Some(cells) if cells <= budget => None,
+        _ => Some(materialization_budget_error()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn materialization_budget_error() -> ExcelError {
+    // The same bare #NUM! the generated-array guard has always returned.
+    ExcelError::new(ExcelErrorKind::Num)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -253,6 +360,8 @@ impl ResourceEnvelope {
                 graph_source_bytes: Some(graph_source),
                 spill_overlay_bytes: Some(spill_overlay),
                 disk_scratch_policy: Some(self.disk_scratch),
+                materialized_array_cells: None,
+                materialized_array_text_bytes: None,
             },
             work: WorkResourceBudget {
                 max_work_units: Some(self.max_work_units),
@@ -457,6 +566,8 @@ pub(crate) struct ResourceLedger {
     deadline_checkpoints: u64,
     exhaustion: Option<ResourceExhaustionReason>,
     elapsed: ElapsedClock,
+    active_elapsed_before_step: Duration,
+    recalc_retained_current: u64,
 }
 
 impl fmt::Debug for ResourceLedger {
@@ -492,6 +603,8 @@ impl ResourceLedger {
             deadline_checkpoints: 0,
             exhaustion: None,
             elapsed,
+            active_elapsed_before_step: Duration::ZERO,
+            recalc_retained_current: 0,
         }
     }
 
@@ -502,6 +615,22 @@ impl ResourceLedger {
         elapsed: ElapsedClock,
     ) -> Self {
         Self::with_elapsed_clock(request_id, budgets, elapsed)
+    }
+
+    pub(crate) fn account_recalc_retained(
+        &mut self,
+        bytes: u64,
+    ) -> Result<(), ResourceLedgerError> {
+        self.release_retained(self.recalc_retained_current)?;
+        self.recalc_retained_current = 0;
+        self.reserve_retained(bytes)?;
+        self.recalc_retained_current = bytes;
+        Ok(())
+    }
+
+    pub(crate) fn resume_job(&mut self, work: u64, elapsed: Duration) {
+        self.work_charged = work;
+        self.active_elapsed_before_step = elapsed;
     }
 
     fn exhausted(
@@ -738,6 +867,25 @@ impl ResourceLedger {
         Ok(())
     }
 
+    /// Whether the request has a deadline or a work-unit limit, the two
+    /// budgets a function can run into mid-call.
+    #[inline]
+    pub(crate) fn limits_time_or_work(&self) -> bool {
+        self.budgets.deadline.max_elapsed.is_some() || self.budgets.work.max_work_units.is_some()
+    }
+
+    /// Time left before the deadline and the configured limit, if one is set.
+    pub(crate) fn deadline_remaining(&self) -> Option<(Duration, Duration)> {
+        let limit = self.budgets.deadline.max_elapsed?;
+        let elapsed = (self.elapsed)().saturating_add(self.active_elapsed_before_step);
+        Some((limit.saturating_sub(elapsed), limit))
+    }
+
+    /// `(work charged so far, work limit)`.
+    pub(crate) fn work_state(&self) -> (u64, Option<u64>) {
+        (self.work_charged, self.budgets.work.max_work_units)
+    }
+
     pub fn checkpoint_deadline(&mut self) -> Result<(), ResourceLedgerError> {
         self.preflight_commit_window(Duration::ZERO)
     }
@@ -750,7 +898,7 @@ impl ResourceLedger {
         let Some(limit) = self.budgets.deadline.max_elapsed else {
             return Ok(());
         };
-        let elapsed = (self.elapsed)();
+        let elapsed = (self.elapsed)().saturating_add(self.active_elapsed_before_step);
         let projected = elapsed.checked_add(estimate).unwrap_or(Duration::MAX);
         if projected >= limit {
             let limit_ns = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
@@ -781,5 +929,65 @@ impl ResourceLedger {
             deadline_checkpoints: self.deadline_checkpoints,
             exhaustion: self.exhaustion,
         }
+    }
+}
+
+#[cfg(test)]
+mod array_text_meter_tests {
+    use super::*;
+    use formualizer_common::LiteralValue;
+
+    #[test]
+    fn only_text_is_charged_and_the_budget_is_inclusive() {
+        let mut meter = ArrayTextMeter::new(10);
+        for value in [
+            LiteralValue::Number(1.0),
+            LiteralValue::Boolean(true),
+            LiteralValue::Empty,
+            LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)),
+        ] {
+            meter.charge(&value).unwrap();
+        }
+        // Bytes, not characters: `é` is two.
+        meter.charge(&LiteralValue::Text("ééé".into())).unwrap();
+        meter.charge(&LiteralValue::Text("abcd".into())).unwrap();
+        let error = meter.charge(&LiteralValue::Text("x".into())).unwrap_err();
+        assert_eq!(error.kind, ExcelErrorKind::Num);
+        // Once over, it stays over.
+        assert!(meter.charge(&LiteralValue::Text(String::new())).is_err());
+    }
+
+    #[test]
+    fn a_repeated_value_is_charged_before_it_exists() {
+        assert!(
+            ArrayTextMeter::new(1 << 20)
+                .charge_bytes(1024, 1024)
+                .is_ok()
+        );
+        assert!(
+            ArrayTextMeter::new(1 << 20)
+                .charge_bytes(1024, 1025)
+                .is_err()
+        );
+        // Products that do not fit `u64` are over any budget.
+        assert!(
+            ArrayTextMeter::new(u64::MAX - 1)
+                .charge_bytes(u64::MAX, u64::MAX)
+                .is_err()
+        );
+        assert!(ArrayTextMeter::new(0).charge_bytes(0, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn the_default_budget_holds_a_thousand_full_cells() {
+        // 32,767 four-byte characters is the most one cell's text can take.
+        let full_cell = 32_767 * 4;
+        assert!(DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES / full_cell >= 1_000);
+        assert_eq!(
+            EvaluationBudgets::default()
+                .scratch
+                .materialized_array_text_bytes,
+            None
+        );
     }
 }

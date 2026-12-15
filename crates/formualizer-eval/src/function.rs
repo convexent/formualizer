@@ -11,6 +11,36 @@ use crate::{
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_parse::parser::ReferenceType;
 
+/// Function code is an unwind boundary; engine bookkeeping stays outside it.
+pub(crate) fn catch_function_panic<T>(
+    name: &str,
+    run: impl FnOnce() -> T,
+) -> Result<T, ExcelError> {
+    catch_external_panic(run).map_err(|payload| ExcelError::from_function_panic(name, &*payload))
+}
+
+/// The only raw unwind catch used by execution/metadata/resolver adapters.
+pub(crate) fn catch_external_panic<T>(
+    run: impl FnOnce() -> T,
+) -> Result<T, Box<dyn std::any::Any + Send>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+}
+
+/// Dispatch supports both ordinary values and optional reference results.
+pub(crate) trait PanicResult {
+    fn panicked(error: ExcelError) -> Self;
+}
+impl<T> PanicResult for Result<T, ExcelError> {
+    fn panicked(error: ExcelError) -> Self {
+        Err(error)
+    }
+}
+impl<T> PanicResult for Option<Result<T, ExcelError>> {
+    fn panicked(error: ExcelError) -> Self {
+        Some(Err(error))
+    }
+}
+
 /// One-pass result for a function used where either a reference or a value is valid.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -105,10 +135,99 @@ bitflags::bitflags! {
 /// This trait uses a capability-based model (`FnCaps`) to declare function
 /// properties, enabling the evaluation engine to select the most optimal
 /// execution path (e.g., scalar, vectorized, parallel).
+/// Engine-internal identity of a built-in function with a family kernel.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FamilyKernel {
+    Sum,
+    Average,
+    /// `IF`: lifted element-wise (P2-M3), not a range kernel.
+    If,
+    /// `SUMIF(S)`, `COUNTIF(S)`, `AVERAGEIF(S)`: a family run memoizes by
+    /// its varying arguments (the result is a function of them and of the
+    /// absolute ranges).
+    CriteriaAggregate,
+    /// `VLOOKUP`, `HLOOKUP`, `MATCH`: memoized like `CriteriaAggregate`.
+    Lookup,
+    /// Scalar builtins the elementwise lift runs on typed lanes (P2-M3).
+    Round,
+    Abs,
+    Min,
+    Max,
+    And,
+    Or,
+    IfError,
+    /// `COUNT`: a windowed range kernel.
+    Count,
+    /// Program 3: type tests and date parts on typed lanes (a clean
+    /// operand's result without the walk).
+    IsNumber,
+    IsText,
+    IsLogical,
+    IsBlank,
+    IsError,
+    IsErr,
+    IsNa,
+    Year,
+    Month,
+    Day,
+    Weekday,
+}
+
+impl FamilyKernel {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Sum => "SUM",
+            Self::Average => "AVERAGE",
+            Self::If => "IF",
+            Self::CriteriaAggregate => "CRITERIA",
+            Self::Lookup => "LOOKUP",
+            Self::Round => "ROUND",
+            Self::Abs => "ABS",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+            Self::And => "AND",
+            Self::Or => "OR",
+            Self::IfError => "IFERROR",
+            Self::Count => "COUNT",
+            Self::IsNumber => "ISNUMBER",
+            Self::IsText => "ISTEXT",
+            Self::IsLogical => "ISLOGICAL",
+            Self::IsBlank => "ISBLANK",
+            Self::IsError => "ISERROR",
+            Self::IsErr => "ISERR",
+            Self::IsNa => "ISNA",
+            Self::Year => "YEAR",
+            Self::Month => "MONTH",
+            Self::Day => "DAY",
+            Self::Weekday => "WEEKDAY",
+        }
+    }
+}
+
 pub trait Function: Send + Sync + 'static {
     /// Capability flags for this function
     fn caps(&self) -> FnCaps {
         FnCaps::PURE
+    }
+
+    /// Engine-internal: the family kernel that reproduces this function
+    /// exactly over a family run. Only the built-in implementations return
+    /// `Some`; an override registered under the same name keeps `None`, so
+    /// the engine evaluates it through `eval`.
+    #[doc(hidden)]
+    fn family_kernel(&self) -> Option<FamilyKernel> {
+        None
+    }
+
+    /// Engine-internal: true only for the built-in `SumFn` implementation, so
+    /// top-level unparenthesized `SUM(...)` can apply Excel's `< 8` ULP
+    /// cancellation snap without invoking `family_kernel()` or intercepting
+    /// custom user overrides.
+    #[doc(hidden)]
+    fn is_builtin_sum(&self) -> bool {
+        false
     }
 
     fn name(&self) -> &'static str;
@@ -122,10 +241,11 @@ pub trait Function: Send + Sync + 'static {
         false
     }
     fn volatile(&self) -> bool {
-        self.caps().contains(FnCaps::VOLATILE)
+        crate::external_callbacks::dispatch_metadata(self, FnCaps::empty, || self.caps())
+            .contains(FnCaps::VOLATILE)
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        if self.min_args() > 0 {
+        if crate::external_callbacks::dispatch_metadata(self, || 0, || self.min_args()) > 0 {
             panic!("Non-zero min_args must have a valid arg_schema");
         } else {
             &[]
@@ -149,6 +269,16 @@ pub trait Function: Send + Sync + 'static {
         None
     }
 
+    /// Promise to report every known unavailable or unverified executed mode
+    /// through FunctionContext. This is independent of PURE/optimization flags
+    /// and does not certify numerical equivalence. The promise must remain
+    /// side-effect free and stable for this provider instance's lifetime.
+    /// Unattested providers default
+    /// to unknown coverage; crate-owned registrations have a sealed obligation.
+    fn reports_known_limitations(&self) -> bool {
+        false
+    }
+
     /// Explicit semantic classification for this call arity.
     ///
     /// The public default is intentionally untrusted. The registry supplies a
@@ -160,11 +290,19 @@ pub trait Function: Send + Sync + 'static {
     #[inline]
     fn function_salt(&self) -> u64 {
         // Stable hash of function name + namespace
-        let full_name = if self.namespace().is_empty() {
-            self.name().to_string()
-        } else {
-            format!("{}::{}", self.namespace(), self.name())
-        };
+        let full_name =
+            if crate::external_callbacks::dispatch_metadata(self, || "", || self.namespace())
+                .is_empty()
+            {
+                crate::external_callbacks::dispatch_metadata(self, || "", || self.name())
+                    .to_string()
+            } else {
+                format!(
+                    "{}::{}",
+                    crate::external_callbacks::dispatch_metadata(self, || "", || self.namespace()),
+                    crate::external_callbacks::dispatch_metadata(self, || "", || self.name())
+                )
+            };
         crate::rng::fnv1a64(full_name.as_bytes())
     }
 
@@ -182,7 +320,11 @@ pub trait Function: Send + Sync + 'static {
         &self,
         result: crate::traits::CalcValue<'a>,
     ) -> crate::traits::CalcValue<'a> {
-        let format = self.propagate_format(&result);
+        let format = crate::external_callbacks::dispatch_metadata(
+            self,
+            || None,
+            || self.propagate_format(&result),
+        );
         result.with_format(format)
     }
 
@@ -245,13 +387,21 @@ pub trait Function: Send + Sync + 'static {
         // validation cannot fail; only the min-arity check is meaningful.
         // (LET/LAMBDA already bypass validation via `dispatch` overrides for
         // the same reason.)
-        if self.caps().contains(FnCaps::SHORT_CIRCUIT) {
-            if args.len() < self.min_args() {
+        if crate::external_callbacks::dispatch_metadata(self, FnCaps::empty, || self.caps())
+            .contains(FnCaps::SHORT_CIRCUIT)
+        {
+            if args.len()
+                < crate::external_callbacks::dispatch_metadata(self, || 0, || self.min_args())
+            {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(formualizer_common::ExcelErrorKind::Value).with_message(
                         format!(
                             "Too few arguments: expected at least {}, got {}",
-                            self.min_args(),
+                            crate::external_callbacks::dispatch_metadata(
+                                self,
+                                || 0,
+                                || self.min_args()
+                            ),
                             args.len()
                         ),
                     ),
@@ -262,16 +412,39 @@ pub trait Function: Send + Sync + 'static {
                 .map(|result| self.apply_format_propagation(result));
         }
 
+        // A scalar parameter handed several cells evaluates once per cell.
+        let caps =
+            crate::external_callbacks::dispatch_metadata(self, FnCaps::empty, || self.caps());
+        if caps.contains(FnCaps::ELEMENTWISE) {
+            let schema = crate::external_callbacks::dispatch_metadata(
+                self,
+                || &[] as &'static [ArgSchema],
+                || self.arg_schema(),
+            );
+            if let Some(result) = crate::lift::lift_scalar_arguments(self, caps, args, schema, ctx)
+            {
+                return result;
+            }
+        }
+
         // Central argument validation (includes min-arity check)
         {
-            use crate::args::{ValidationOptions, validate_and_prepare};
-            let schema = self.arg_schema();
-            if let Err(e) = validate_and_prepare(
+            use crate::args::{ValidationOptions, validate_and_prepare_inline};
+            let schema = crate::external_callbacks::dispatch_metadata(
+                self,
+                || &[] as &'static [ArgSchema],
+                || self.arg_schema(),
+            );
+            if let Err(e) = validate_and_prepare_inline(
                 args,
                 schema,
                 ValidationOptions {
                     warn_only: false,
-                    min_args: self.min_args(),
+                    min_args: crate::external_callbacks::dispatch_metadata(
+                        self,
+                        || 0,
+                        || self.min_args(),
+                    ),
                 },
             ) {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -280,5 +453,105 @@ pub trait Function: Send + Sync + 'static {
 
         self.eval(args, ctx)
             .map(|result| self.apply_format_propagation(result))
+    }
+}
+
+#[cfg(test)]
+mod argument_preparation_tests {
+    use super::*;
+    use crate::{test_workbook::TestWorkbook, traits::CalcValue};
+    use formualizer_common::ExcelErrorKind;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Count(Arc<AtomicUsize>);
+    impl Function for Count {
+        fn name(&self) -> &'static str {
+            "ARGCOUNT"
+        }
+        fn eval<'a, 'b, 'c>(
+            &self,
+            _args: &'c [ArgumentHandle<'a, 'b>],
+            _ctx: &dyn crate::traits::FunctionContext<'b>,
+        ) -> Result<CalcValue<'b>, ExcelError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(CalcValue::Scalar(LiteralValue::Number(-7.0)))
+        }
+    }
+
+    #[test]
+    fn nested_validation_memo_is_linear() -> Result<(), Box<dyn std::error::Error>> {
+        crate::builtins::load_builtins();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wb = TestWorkbook::new().with_function(Arc::new(Count(Arc::clone(&calls))));
+        let interp = wb.interpreter();
+        let formula = format!("={}ARGCOUNT(){}", "ABS(".repeat(12), ")".repeat(12));
+        let ast = formualizer_parse::parser::parse(&formula)?;
+        for expected in 1..=2 {
+            assert_eq!(
+                interp.evaluate_ast(&ast)?.into_literal(),
+                LiteralValue::Number(7.0)
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                expected,
+                "one leaf evaluation per recalc, not 2^depth"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_omitted_and_validation_errors_are_preserved() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::builtins::load_builtins();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wb = TestWorkbook::new().with_function(Arc::new(Count(Arc::clone(&calls))));
+        let interp = wb.interpreter();
+        for (formula, expected) in [
+            ("=IF(TRUE,7,ARGCOUNT())", LiteralValue::Number(7.0)),
+            ("=IF(FALSE,ARGCOUNT(),7)", LiteralValue::Number(7.0)),
+            ("=IFERROR(7,ARGCOUNT())", LiteralValue::Number(7.0)),
+            ("=IFERROR(1/0,7)", LiteralValue::Number(7.0)),
+            (
+                "=CHOOSE(2,ARGCOUNT(),7,ARGCOUNT())",
+                LiteralValue::Number(7.0),
+            ),
+            ("=IF(TRUE,,ARGCOUNT())", LiteralValue::Number(0.0)),
+            ("=CHOOSE(2,ARGCOUNT(),)", LiteralValue::Number(0.0)),
+        ] {
+            let ast = formualizer_parse::parser::parse(formula)?;
+            assert_eq!(
+                interp.evaluate_ast(&ast)?.into_literal(),
+                expected,
+                "{formula}"
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "untaken branches stay lazy"
+        );
+        for (formula, kind) in [
+            ("=ROUND(1/0,ARGCOUNT())", ExcelErrorKind::Div),
+            ("=ROUND(NA(),1/0)", ExcelErrorKind::Na),
+            ("=ROUND(NA())", ExcelErrorKind::Value),
+            ("=ABS(\"not a number\")", ExcelErrorKind::Value),
+        ] {
+            let ast = formualizer_parse::parser::parse(formula)?;
+            let result = interp.evaluate_ast(&ast)?.into_literal();
+            assert!(
+                matches!(result, LiteralValue::Error(ref e) if e.kind == kind),
+                "{formula}: {result:?}"
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "validation stops at the first error"
+        );
+        Ok(())
     }
 }

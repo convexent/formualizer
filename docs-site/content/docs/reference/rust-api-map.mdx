@@ -19,10 +19,7 @@ Formualizer is organized as a modular Rust workspace, allowing users to depend o
 
 ## Feature Flags
 
-- `wasm_plugins`: Enables loading custom functions via WebAssembly modules.
-- `wasm_runtime_wasmtime`: Uses Wasmtime as the backend for WASM plugins.
-- `umya_integration`: Provides helpers for integrating with the `umya-spreadsheet` crate.
-- `serde`: Enables Serde serialization/deserialization for core types.
+The `formualizer` facade enables the workbook by default. Add the optional `arrow` feature for `ColumnData::try_from_arrow` and `Workbook::set_record_batches`. Typed column buffers and sparse writes are available with the workbook feature alone.
 
 ## Key Types and Methods
 
@@ -47,16 +44,33 @@ Used within `ExcelError` to categorize calculation failures.
 The `Workbook` type in `formualizer-workbook` is the central coordinator.
 
 - `add_sheet(name)`: Create a new sheet.
-- `set_value(address, value)`: Update a cell with a literal.
-- `set_formula(address, formula)`: Update a cell with a formula string.
-- `evaluate(address)`: Trigger evaluation for a specific cell and its dependencies.
+- `set_value(sheet, row, col, value)` and `set_formula(sheet, row, col, formula)` edit one cell.
+- `set_values(sheet, start_row, start_col, rows)` writes row-major slices of `Vec<LiteralValue>`.
+- `set_columns(sheet, start_row, start_col, columns)` writes a slice of equal-length `ColumnData` buffers.
+- `set_cells(sheet, &batch)` writes 1-based coordinates and tagged values from a `CellBatch`. At repeated coordinates, the last entry wins.
+- `evaluate_cell(sheet, row, col)` evaluates a cell and its dependencies.
+
+All three bulk methods return `Result<WriteRangeReport, IoError>`. The report contains inclusive bounds and `history_cleared`. Recording defaults to off. Use `Workbook::new_with_config(WorkbookConfig::interactive().with_changelog(true))` to retain ordinary edits, and inspect `can_undo()` and `can_redo()` before navigating history.
+
+### Interruptible Recalculation
+
+`formualizer_eval::engine` exports `EvaluationStop`, `EvaluationProgress`, `RecalcJobOptions`, `RecalcJobError`, `RecalcOutcome`, `StepReport`, `StepPhase`, `StepProgress`, `StepDelta`, `SlowUnitKind` and `SlowUnitReport`.
+
+- `evaluate_all_until(stop)`: implicit continuation returning Complete or Incomplete.
+- `begin_recalc(options)`, `step_recalc(stop)`, `prioritize_recalc(targets)`: explicit job control returning typed job errors.
+- `recalc_with(options, stop_per_step, on_step)`: callback driver returning Finished, Cancelled or Paused; the callback receives mutable Engine or Workbook access.
+- `cancel_recalc()`, `has_active_recalc_job()`: lifecycle control.
+- `has_pending_in_rect(...)`, `pending_cells_in_rect(...)`: zero-based inclusive viewport queries.
+
+Workbook exposes the same methods; explicit job methods return `RecalcJobError` directly. Existing evaluation methods retain their error types, with `ExcelErrorExtra::RecalcJobActive` identifying a refused request. See [Interruptible Recalculation](/docs/guides/interruptible-recalculation).
 
 ### SheetPort Runtime
 `SheetPort` and `SheetPortSession` in `formualizer-sheetport` provide structured I/O.
 
-- `SheetPortSession::new(manifest, workbook)`: Initialize a session.
-- `session.write_inputs(map)`: Update multiple inputs at once.
-- `session.read_outputs()`: Extract computed results based on the manifest.
+- `SheetPortSession::new(workbook, manifest)`: Bind a manifest to a workbook the session owns; `SheetPort::new(&mut workbook, manifest)` borrows it instead.
+- `session.write_inputs(update)`: Validate and write an `InputUpdate` (`InputUpdate::from_iter([("rate", LiteralValue::Number(0.05))])`).
+- `session.evaluate_once(options)` / `session.read_outputs()`: Recalculate and read the output ports.
+- `sheetport_spec::Manifest::new(id).port(Port::input(id, location, schema))`: Build a manifest in code; `Manifest::from_yaml_str` and `to_yaml` convert to and from YAML.
 
 ## See Also
 

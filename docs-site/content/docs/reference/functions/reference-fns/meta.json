@@ -3,10 +3,13 @@
   "defaultOpen": false,
   "pages": [
     "index",
+    "anchorarray",
+    "areas",
     "hyperlink",
     "index-fn",
     "indirect",
-    "offset"
+    "offset",
+    "single"
   ],
   "title": "Reference Functions"
 }

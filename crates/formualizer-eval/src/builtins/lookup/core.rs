@@ -15,10 +15,12 @@
 //!   TODO(excel-nuance): refine boolean/text/number coercion differences.
 
 use super::lookup_utils::{SearchedVector, cmp_for_lookup, find_exact_index};
-use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::args::{
+    ArgSchema, CoercionPolicy, ShapeKind, ValidationOptions, validate_and_prepare_inline,
+};
 use crate::engine::{DateSystem, lookup_index_cache::LookupAxis};
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::ArgKind;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
@@ -72,13 +74,12 @@ fn binary_search_searched(
     if mode == 0 || searched.is_empty() {
         return None;
     }
-    // Only ascending binary search currently (mode 1); descending path kept linear for now.
     if mode == 1 {
         // largest <= needle
         let mut lo = 0usize;
         let mut hi = searched.len();
         while lo < hi {
-            let mid = (lo + hi) / 2;
+            let mid = lo + (hi - lo) / 2;
             match cmp_for_lookup(searched.get(mid), needle, date_system) {
                 Some(c) => {
                     if c > 0 {
@@ -93,21 +94,70 @@ fn binary_search_searched(
             }
         }
         if lo == 0 { None } else { Some(lo - 1) }
-    } else {
-        // -1 mode handled via linear fallback since semantics differ (smallest >=)
-        let mut best: Option<usize> = None;
-        for i in 0..searched.len() {
-            if let Some(c) = cmp_for_lookup(searched.get(i), needle, date_system) {
-                if c == 0 {
-                    return Some(i);
+    } else if mode == -1 {
+        // smallest >= needle on descending input: first exact match if present,
+        // otherwise last entry strictly > needle.
+        let mut lo = 0usize;
+        let mut hi = searched.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match cmp_for_lookup(searched.get(mid), needle, date_system) {
+                Some(c) => {
+                    if c > 0 {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
                 }
-                if c >= 0 && best.is_none_or(|b| i > b) {
-                    best = Some(i);
-                }
+                None => unreachable!(
+                    "SearchedVector contains only entries comparable with the lookup value"
+                ),
             }
         }
-        best
+        if lo < searched.len() && cmp_for_lookup(searched.get(lo), needle, date_system) == Some(0) {
+            Some(lo)
+        } else if lo > 0 {
+            Some(lo - 1)
+        } else {
+            None
+        }
+    } else {
+        None
     }
+}
+
+/// Preserve lookup-value errors ahead of validation errors in the optional
+/// match mode or return index.
+fn dispatch_lookup<'a, 'b>(
+    function: &dyn Function,
+    args: &[ArgumentHandle<'a, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let schema = function.arg_schema();
+    let min_args = function.min_args();
+    if (min_args..=schema.len()).contains(&args.len()) {
+        let scalar = match args[0].value()? {
+            CalcValue::Range(view) => view.as_1x1(),
+            CalcValue::Scalar(value) | CalcValue::AnnotatedScalar(value, _) => Some(value),
+            CalcValue::Callable(_) => None,
+        };
+        if let Some(error @ LiteralValue::Error(_)) = scalar {
+            return Ok(CalcValue::Scalar(error));
+        }
+    }
+    if let Err(error) = validate_and_prepare_inline(
+        args,
+        schema,
+        ValidationOptions {
+            warn_only: false,
+            min_args,
+        },
+    ) {
+        return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+    function
+        .eval(args, ctx)
+        .map(|value| function.apply_format_propagation(value))
 }
 
 #[derive(Debug)]
@@ -169,6 +219,9 @@ pub struct MatchFn;
 /// Caps: PURE, LOOKUP
 /// [formualizer-docgen:schema:end]
 impl Function for MatchFn {
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Lookup)
+    }
     fn name(&self) -> &'static str {
         "MATCH"
     }
@@ -177,8 +230,8 @@ impl Function for MatchFn {
     }
     func_caps!(PURE, LOOKUP);
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // lookup_value (any scalar)
                 ArgSchema {
@@ -217,6 +270,13 @@ impl Function for MatchFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        dispatch_lookup(self, args, ctx)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -227,8 +287,27 @@ impl Function for MatchFn {
                 ExcelError::new(ExcelErrorKind::Na),
             )));
         }
-        let cv = args[0].value()?;
-        let lookup_value = cv.into_literal();
+        // An array (or multi-cell range) of lookup values lifts the call, as
+        // in Excel: one MATCH per element, giving an array of results.
+        match args[0].value()?.into_literal() {
+            LiteralValue::Array(needles) => {
+                let cost = super::lookup_utils::lookup_cost(&args[1]);
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
+                    MatchFn::lookup_one(args, ctx, needle)
+                })
+            }
+            lookup_value => MatchFn::lookup_one(args, ctx, lookup_value),
+        }
+    }
+}
+
+impl MatchFn {
+    /// One `MATCH` of a single lookup value (the arity is already checked).
+    fn lookup_one<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+        lookup_value: LiteralValue,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if let LiteralValue::Error(e) = lookup_value {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
@@ -245,6 +324,7 @@ impl Function for MatchFn {
                 match mt_val {
                     LiteralValue::Number(n) => match_type = n,
                     LiteralValue::Int(i) => match_type = i as f64,
+                    LiteralValue::Boolean(b) => match_type = if b { 1.0 } else { 0.0 },
                     LiteralValue::Text(s) => {
                         if let Ok(n) = s.parse::<f64>() {
                             match_type = n;
@@ -304,76 +384,39 @@ impl Function for MatchFn {
                         )));
                     }
 
-                    // Fallback for approximate match modes (handled via materialization for now)
-                    let mut values: Vec<LiteralValue> = Vec::new();
-                    if let Err(e) = rv.for_each_cell(&mut |v| {
-                        values.push(v.clone());
-                        Ok(())
-                    }) {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-
-                    // Project out the entries an approximate search ignores
-                    // (blanks and entries outside the needle's value class)
-                    // before both the sortedness guard and the search itself.
-                    let searched =
-                        match SearchedVector::new(&values, &lookup_value, ctx.date_system()) {
-                            Ok(searched) => searched,
-                            Err(error) => {
-                                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                    error,
-                                )));
-                            }
-                        };
-
-                    // Lightweight unsorted detection for approximate modes
-                    let is_sorted = if mt == 1 {
-                        searched.is_sorted_ascending()
-                    } else if mt == -1 {
-                        searched.is_sorted_descending()
+                    // Approximate modes: use the cached sorted projection on the
+                    // lookup index when warmed (O(1) sortedness guard + O(log N)
+                    // binary search), or stream directly over Arrow chunks without
+                    // materializing a column Vec when below the cache threshold.
+                    let axis = if rv.dims().1 == 1 {
+                        Some(LookupAxis::ColumnInView(0))
+                    } else if rv.dims().0 == 1 {
+                        Some(LookupAxis::RowInView(0))
                     } else {
-                        true
+                        None
                     };
-                    if !is_sorted {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new(ExcelErrorKind::Na),
-                        )));
-                    }
-                    let idx = if searched.len() < 8 {
-                        // linear small
-                        let mut best: Option<usize> = None;
-                        for i in 0..searched.len() {
-                            if let Some(c) =
-                                cmp_for_lookup(searched.get(i), &lookup_value, ctx.date_system())
-                            {
-                                // compare candidate to needle
-                                if mt == 1 {
-                                    // v <= needle
-                                    if (c == 0 || c == -1) && (best.is_none() || i > best.unwrap())
-                                    {
-                                        best = Some(i);
-                                    }
-                                } else {
-                                    // -1, v >= needle. Excel returns the *first*
-                                    // entry of an exact-match run on a descending
-                                    // range, but the *last* entry that still
-                                    // qualifies when the needle falls between two
-                                    // values. This mirrors the >= 8 path.
-                                    if c == 0 {
-                                        best = Some(i);
-                                        break;
-                                    }
-                                    if c == 1 && (best.is_none() || i > best.unwrap()) {
-                                        best = Some(i);
-                                    }
-                                }
-                            }
+                    let idx = if let Some(axis) = axis {
+                        if let Some(index) = ctx.get_lookup_index(&rv, axis) {
+                            index.find_approximate(&lookup_value, mt)
+                        } else {
+                            super::lookup_utils::approximate_search_in_view(
+                                &rv,
+                                axis,
+                                &lookup_value,
+                                mt,
+                                ctx.date_system(),
+                            )?
                         }
-                        best
                     } else {
-                        binary_search_searched(&searched, &lookup_value, mt, ctx.date_system())
+                        let mut owned: Vec<LiteralValue> = Vec::new();
+                        if let Err(e) = rv.for_each_cell(&mut |v| {
+                            owned.push(v.clone());
+                            Ok(())
+                        }) {
+                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                        }
+                        binary_search_match(&owned, &lookup_value, mt, ctx.date_system())?
                     };
-                    let idx = idx.map(|i| searched.original_position(i));
                     match idx {
                         Some(i) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
                             (i + 1) as i64,
@@ -444,7 +487,7 @@ pub struct VLookupFn;
 /// `VLOOKUP` searches vertically and returns the matching row's value from `col_index_num`.
 ///
 /// # Remarks
-/// - `col_index_num` is 1-based and must be within the table width.
+/// - `col_index_num` is 1-based. On a match, a column beyond the table width returns `#REF!`.
 /// - `range_lookup` defaults to `TRUE`, matching Excel and LibreOffice.
 /// - When `range_lookup=TRUE`, approximate match logic is used against the first column.
 /// - In exact mode, a blank candidate never matches. A blank lookup value matches a real numeric zero, but not blank, text, or boolean candidates.
@@ -501,6 +544,9 @@ pub struct VLookupFn;
 /// Caps: PURE, LOOKUP
 /// [formualizer-docgen:schema:end]
 impl Function for VLookupFn {
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Lookup)
+    }
     fn name(&self) -> &'static str {
         "VLOOKUP"
     }
@@ -509,8 +555,8 @@ impl Function for VLookupFn {
     }
     func_caps!(PURE, LOOKUP);
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // lookup_value
                 ArgSchema {
@@ -560,6 +606,13 @@ impl Function for VLookupFn {
         });
         &SCHEMA
     }
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        dispatch_lookup(self, args, ctx)
+    }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -570,8 +623,39 @@ impl Function for VLookupFn {
                 ExcelError::new(ExcelErrorKind::Na),
             )));
         }
-        let lookup_value = args[0].value()?.into_literal();
+        // An array (or multi-cell range) of lookup values lifts the call, as
+        // in Excel: one VLOOKUP per element, giving an array of results.
+        match args[0].value()?.into_literal() {
+            LiteralValue::Array(needles) => {
+                let cost = super::lookup_utils::lookup_cost(&args[1]);
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
+                    VLookupFn::lookup_one(args, ctx, needle)
+                })
+            }
+            lookup_value => VLookupFn::lookup_one(args, ctx, lookup_value),
+        }
+    }
+}
 
+/// Validate the return column only after a row matches. A lookup miss takes
+/// priority over a column above the table width.
+fn vlookup_result_column(index: i64, width: usize) -> Result<usize, ExcelError> {
+    usize::try_from(index - 1)
+        .ok()
+        .filter(|&column| column < width)
+        .ok_or_else(ExcelError::new_ref)
+}
+
+impl VLookupFn {
+    /// One `VLOOKUP` of a single lookup value (the arity is already checked).
+    fn lookup_one<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+        lookup_value: LiteralValue,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if let LiteralValue::Error(error) = lookup_value {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+        }
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
         let col_index = match args[2].value()?.into_literal() {
@@ -594,13 +678,7 @@ impl Function for VLookupFn {
             let current_sheet = ctx.current_sheet();
             let rv = ctx.resolve_range_view(&table_ref, current_sheet)?;
             let (rows, cols) = rv.dims();
-            if col_index as usize > cols {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Ref),
-                )));
-            }
 
-            let first_col_view = rv.sub_view(0, 0, rows, 1);
             let row_idx_opt = if !approximate {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 if !wildcard_mode
@@ -608,6 +686,7 @@ impl Function for VLookupFn {
                 {
                     index.find_first_exact(&lookup_value)
                 } else {
+                    let first_col_view = rv.sub_view(0, 0, rows, 1);
                     super::lookup_utils::find_exact_index_in_view(
                         &first_col_view,
                         &lookup_value,
@@ -615,31 +694,30 @@ impl Function for VLookupFn {
                         ctx.date_system(),
                     )?
                 }
+            } else if let Some(index) = ctx.get_lookup_index(&rv, LookupAxis::ColumnInView(0)) {
+                // Cached sorted projection on the lookup index: O(1) sortedness
+                // guard and O(log N) binary search with zero per-call materialization.
+                index.find_approximate(&lookup_value, 1)
             } else {
-                // Fallback for approximate mode (requires materializing first column for now)
-                let mut first_col: Vec<LiteralValue> = Vec::new();
-                first_col_view.for_each_row(&mut |row| {
-                    first_col.push(row[0].clone());
-                    Ok(())
-                })?;
-                if first_col.is_empty() {
-                    None
-                } else {
-                    binary_search_match(&first_col, &lookup_value, 1, ctx.date_system())?
-                }
+                // Below-threshold / uncached approximate mode: single-pass streaming
+                // over Arrow chunks without materializing a column Vec.
+                super::lookup_utils::approximate_search_in_view(
+                    &rv,
+                    LookupAxis::ColumnInView(0),
+                    &lookup_value,
+                    1,
+                    ctx.date_system(),
+                )?
             };
 
             match row_idx_opt {
                 Some(i) => {
-                    let target_col_idx = (col_index - 1) as usize;
+                    let target_col_idx = vlookup_result_column(col_index, cols)?;
+                    // An empty matched cell stays Empty, as in Excel: an enclosing
+                    // function sees a blank (`ISBLANK` is TRUE, `&""` gives ""), and
+                    // only a formula cell holding the result shows 0 (result
+                    // finalization). Array tables below hold no blanks in Excel.
                     let v = rv.get_cell(i, target_col_idx);
-                    // Excel treats a direct reference to an empty cell as 0.
-                    // VLOOKUP/HLOOKUP return the referenced cell value, so match Excel by
-                    // materializing Empty as numeric 0. (Empty text "" remains Text(""))
-                    let v = match v {
-                        LiteralValue::Empty => LiteralValue::Number(0.0),
-                        other => other,
-                    };
                     Ok(crate::traits::CalcValue::Scalar(v))
                 }
                 None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -659,11 +737,6 @@ impl Function for VLookupFn {
                 )));
             }
             let width = table.first().map(|r| r.len()).unwrap_or(0);
-            if col_index as usize > width {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Ref),
-                )));
-            }
 
             // First column values for lookup
             let first_col: Vec<LiteralValue> =
@@ -677,7 +750,7 @@ impl Function for VLookupFn {
 
             match row_idx_opt {
                 Some(i) => {
-                    let target_col_idx = (col_index - 1) as usize;
+                    let target_col_idx = vlookup_result_column(col_index, width)?;
                     let val = table
                         .get(i)
                         .and_then(|r| r.get(target_col_idx))
@@ -761,6 +834,9 @@ pub struct HLookupFn;
 /// Caps: PURE, LOOKUP
 /// [formualizer-docgen:schema:end]
 impl Function for HLookupFn {
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Lookup)
+    }
     fn name(&self) -> &'static str {
         "HLOOKUP"
     }
@@ -769,8 +845,8 @@ impl Function for HLookupFn {
     }
     func_caps!(PURE, LOOKUP);
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // lookup_value
                 ArgSchema {
@@ -830,8 +906,27 @@ impl Function for HLookupFn {
                 ExcelError::new(ExcelErrorKind::Na),
             )));
         }
-        let lookup_value = args[0].value()?.into_literal();
+        // An array (or multi-cell range) of lookup values lifts the call, as
+        // in Excel: one HLOOKUP per element, giving an array of results.
+        match args[0].value()?.into_literal() {
+            LiteralValue::Array(needles) => {
+                let cost = super::lookup_utils::lookup_cost(&args[1]);
+                super::lookup_utils::lift_lookup_values(ctx, needles, cost, |needle| {
+                    HLookupFn::lookup_one(args, ctx, needle)
+                })
+            }
+            lookup_value => HLookupFn::lookup_one(args, ctx, lookup_value),
+        }
+    }
+}
 
+impl HLookupFn {
+    /// One `HLOOKUP` of a single lookup value (the arity is already checked).
+    fn lookup_one<'b>(
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+        lookup_value: LiteralValue,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
         let row_index = match args[2].value()?.into_literal() {
@@ -859,16 +954,20 @@ impl Function for HLookupFn {
                     ExcelError::new(ExcelErrorKind::Ref),
                 )));
             }
-            let first_row_view = rv.sub_view(0, 0, 1, cols);
             let col_idx_opt = if approximate {
-                let mut first_row: Vec<LiteralValue> = Vec::with_capacity(cols);
-                first_row_view.for_each_row(&mut |row| {
-                    if first_row.is_empty() {
-                        first_row.extend_from_slice(row);
-                    }
-                    Ok(())
-                })?;
-                binary_search_match(&first_row, &lookup_value, 1, ctx.date_system())?
+                if let Some(index) = ctx.get_lookup_index(&rv, LookupAxis::RowInView(0)) {
+                    // Cached sorted projection on the lookup index: O(1) sortedness
+                    // guard and O(log N) binary search.
+                    index.find_approximate(&lookup_value, 1)
+                } else {
+                    super::lookup_utils::approximate_search_in_view(
+                        &rv,
+                        LookupAxis::RowInView(0),
+                        &lookup_value,
+                        1,
+                        ctx.date_system(),
+                    )?
+                }
             } else {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 if !wildcard_mode
@@ -876,6 +975,7 @@ impl Function for HLookupFn {
                 {
                     index.find_first_exact(&lookup_value)
                 } else {
+                    let first_row_view = rv.sub_view(0, 0, 1, cols);
                     super::lookup_utils::find_exact_index_in_view(
                         &first_row_view,
                         &lookup_value,
@@ -888,11 +988,8 @@ impl Function for HLookupFn {
             match col_idx_opt {
                 Some(i) => {
                     let target_row_idx = (row_index - 1) as usize;
+                    // Empty stays Empty, as in VLOOKUP.
                     let v = rv.get_cell(target_row_idx, i);
-                    let v = match v {
-                        LiteralValue::Empty => LiteralValue::Number(0.0),
-                        other => other,
-                    };
                     Ok(crate::traits::CalcValue::Scalar(v))
                 }
                 None => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -1276,9 +1373,10 @@ mod tests {
     }
 
     #[test]
-    fn vlookup_blank_target_cell_returns_zero() {
-        // Excel treats a direct reference to an empty cell as 0.
-        // VLOOKUP should therefore return 0 (not Empty) when the found cell is empty.
+    fn vlookup_blank_target_cell_returns_empty() {
+        // An empty matched cell is passed on as Empty (ISBLANK of the result
+        // is TRUE in Excel); a formula cell holding it shows 0 after
+        // result finalization.
         let wb = TestWorkbook::new()
             .with_function(Arc::new(VLookupFn))
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(1));
@@ -1305,7 +1403,7 @@ mod tests {
             .dispatch(&args, &ctx.function_context(None))
             .unwrap()
             .into_literal();
-        assert_eq!(v, LiteralValue::Number(0.0));
+        assert_eq!(v, LiteralValue::Empty);
     }
 
     #[test]
@@ -1525,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn hlookup_blank_target_cell_returns_zero() {
+    fn hlookup_blank_target_cell_returns_empty() {
         let wb = TestWorkbook::new()
             .with_function(Arc::new(HLookupFn))
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(1));
@@ -1552,7 +1650,7 @@ mod tests {
             .dispatch(&args, &ctx.function_context(None))
             .unwrap()
             .into_literal();
-        assert_eq!(v, LiteralValue::Number(0.0));
+        assert_eq!(v, LiteralValue::Empty);
     }
 
     #[test]
@@ -2079,5 +2177,76 @@ mod tests {
             .into_literal();
         // match_type -1 finds the smallest value >= 2.5 on descending data: 3 at position 1.
         assert_eq!(v, LiteralValue::Int(1));
+    }
+
+    #[test]
+    fn match_coerces_boolean_match_type_issue_582() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parse;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        // Exact repro layout from #582:
+        // A1:C1 = unsorted text "Zeta", "Alpha", "Mid"
+        // A2:C2 = sorted numbers 1, 2, 3
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Text("Zeta".into()))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 1, 2, LiteralValue::Text("Alpha".into()))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 1, 3, LiteralValue::Text("Mid".into()))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, 1, LiteralValue::Number(1.0))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, 2, LiteralValue::Number(2.0))
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, 3, LiteralValue::Number(3.0))
+            .unwrap();
+
+        let formulas = [
+            (1, r#"=MATCH("Alpha",A1:C1,FALSE)"#, Some(2.0)),
+            (2, r#"=MATCH("Alpha",A1:C1,0)"#, Some(2.0)),
+            (3, r#"=MATCH(2.5,A2:C2,FALSE)"#, None),
+            (4, r#"=MATCH(2.5,A2:C2,TRUE)"#, Some(2.0)),
+            (5, r#"=MATCH("Alpha",A1:C1,1=0)"#, Some(2.0)),
+            (6, r#"=MATCH(2.5,A2:C2,1=1)"#, Some(2.0)),
+            (
+                7,
+                r#"=MATCH("Alpha",{"Zeta","Alpha","Mid"},FALSE)"#,
+                Some(2.0),
+            ),
+            (8, r#"=MATCH(2.5,{1,2,3},FALSE)"#, None),
+            (9, r#"=MATCH(2.5,{1,2,3},TRUE)"#, Some(2.0)),
+        ];
+
+        for (row, formula, _) in formulas {
+            engine
+                .set_cell_formula("Sheet1", row, 5, parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+
+        for (row, formula, expected) in formulas {
+            let got = engine
+                .get_cell_value("Sheet1", row, 5)
+                .unwrap_or(LiteralValue::Empty);
+            match expected {
+                Some(want) => {
+                    let matched = matches!(got, LiteralValue::Number(n) if n == want)
+                        || matches!(got, LiteralValue::Int(i) if i as f64 == want);
+                    assert!(matched, "E{row} ({formula}): expected {want}, got {got:?}");
+                }
+                None => {
+                    assert!(
+                        matches!(got, LiteralValue::Error(ref e) if e.kind == ExcelErrorKind::Na),
+                        "E{row} ({formula}): expected #N/A, got {got:?}"
+                    );
+                }
+            }
+        }
     }
 }

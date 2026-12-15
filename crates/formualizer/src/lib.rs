@@ -72,7 +72,9 @@ pub use formualizer_workbook::{recalculate_file, recalculate_file_with_limit};
 pub use formualizer_workbook::recalculate_xlsx_file;
 #[cfg(all(feature = "workbook", feature = "xlsx-recalc"))]
 pub use formualizer_workbook::{
-    XlsxRecalculateLimits, XlsxRecalculateOptions, XlsxRecalculateResult, recalculate_xlsx_bytes,
+    ExternalLinkPolicy, PreservationState, PreservationStatus, XlsxCellContent, XlsxCellEdit,
+    XlsxLoadLimits, XlsxPassReport, XlsxRecalculateLimits, XlsxRecalculateOptions,
+    XlsxRecalculateResult, recalculate_xlsx_bytes,
 };
 
 #[cfg(feature = "eval")]

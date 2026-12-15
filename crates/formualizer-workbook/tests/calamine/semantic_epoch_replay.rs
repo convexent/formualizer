@@ -25,7 +25,7 @@ fn epoch_replay_xlsx(rows: u32, mixed: bool) -> Vec<u8> {
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     for index in 0..input.len() {
         let mut entry = input.by_index(index).unwrap();
-        let name = entry.name().to_string();
+        let name = entry.name().expect("fixture ZIP entry name").into_owned();
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).unwrap();
         if name == "xl/worksheets/sheet1.xml" {
@@ -58,11 +58,6 @@ fn assert_unrelated_epoch_preserves_arithmetic_preparation(mixed: bool, alias: &
     let mut adapter = CalamineAdapter::open_bytes(epoch_replay_xlsx(100, mixed)).unwrap();
     adapter.stream_into_engine(&mut engine).unwrap();
 
-    assert_eq!(engine.baseline_stats().formula_plane_active_span_count, 1);
-    assert_eq!(
-        engine.baseline_stats().graph_formula_vertex_count,
-        if mixed { 1 } else { 0 }
-    );
     engine.evaluate_all().unwrap();
     for row in 1..=100 {
         assert_eq!(

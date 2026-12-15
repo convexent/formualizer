@@ -15,6 +15,14 @@ use std::sync::Arc;
 
 use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType, TableSpecifier};
 
+/// Actual provider object behind a potential function-as-value reference.
+/// Unknown name-binding metadata remains explicit; no callback is invoked.
+#[derive(Clone)]
+pub(crate) struct FunctionValueReferenceIntent {
+    pub function: Arc<dyn Function>,
+    pub binding_absent: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReferenceInfo {
     /// Excel-style 1-based index of the first sheet covered by the reference.
@@ -102,6 +110,51 @@ pub trait CustomCallable: Send + Sync {
         interp: &Interpreter<'ctx>,
         args: &[LiteralValue],
     ) -> Result<CalcValue<'ctx>, ExcelError>;
+
+    /// Invoke with each argument's optional bound reference alongside the
+    /// already-materialized values.
+    ///
+    /// `references[i]` is the spreadsheet reference argument `i` was written
+    /// as, when it was written as one; `None` otherwise, and a short slice is
+    /// read as `None` for every missing position. A callable that binds its
+    /// arguments to locals uses this to bind a range-valued parameter as
+    /// [`crate::interpreter::LocalBinding::ValueWithReference`], so a by-ref
+    /// argument slot inside the body sees the range rather than a lifted
+    /// array.
+    ///
+    /// Defaults to [`Self::invoke`], so an implementor that does not care
+    /// about references needs no change.
+    fn invoke_with_references<'ctx>(
+        &self,
+        interp: &Interpreter<'ctx>,
+        args: &[LiteralValue],
+        references: &[Option<ReferenceType>],
+    ) -> Result<CalcValue<'ctx>, ExcelError> {
+        let _ = references;
+        self.invoke(interp, args)
+    }
+}
+
+pub(crate) fn is_spreadsheet_error(error: &ExcelError) -> bool {
+    matches!(
+        error.kind,
+        ExcelErrorKind::Null
+            | ExcelErrorKind::Ref
+            | ExcelErrorKind::Name
+            | ExcelErrorKind::Value
+            | ExcelErrorKind::Div
+            | ExcelErrorKind::Na
+            | ExcelErrorKind::Num
+            | ExcelErrorKind::Error
+            | ExcelErrorKind::NImpl
+            | ExcelErrorKind::Spill
+            | ExcelErrorKind::Calc
+            | ExcelErrorKind::Circ
+    ) && matches!(
+        error.extra(),
+        formualizer_common::ExcelErrorExtra::None
+            | formualizer_common::ExcelErrorExtra::Spill { .. }
+    )
 }
 
 #[derive(Clone)]
@@ -153,17 +206,47 @@ impl<'a> std::fmt::Debug for CalcValue<'a> {
     }
 }
 
+// Thread-local instrumentation keeps serial publication regressions deterministic
+// without counting materialization performed by unrelated parallel tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RANGE_MATERIALIZED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> CalcValue<'a> {
+    /// Collapses the value to a [`LiteralValue`], copying a multi-cell range
+    /// into an array.
+    ///
+    /// The conversion is infallible by signature, so a copy that cannot
+    /// complete yields an error *value* rather than a partial array:
+    /// `#NUM!` when the range exceeds the materialisation budget (its cells,
+    /// or the text of a computed view whose uniform tails expand past the
+    /// array text budget they were built under), and
+    /// `#CANCELLED` when the range's cancellation token fires during the
+    /// copy (polled before the first row and between rows, every 4,096 cells
+    /// or more; a single cell is a read and has no checkpoint). Neither is
+    /// silently dropped: an error value propagates through the calling
+    /// function like any other, and the engine never commits a result
+    /// computed across a live cancellation, deadline or work-budget stop.
     pub fn into_literal(self) -> LiteralValue {
         match self {
             CalcValue::Scalar(s) | CalcValue::AnnotatedScalar(s, _) => s,
             CalcValue::Range(rv) => {
                 let (rows, cols) = rv.dims();
+                #[cfg(test)]
+                RANGE_MATERIALIZED_CELLS.with(|count| count.set(count.get() + rows * cols));
                 if rows == 1 && cols == 1 {
                     rv.get_cell(0, 0)
+                } else if let Some(error) = rv.materialization_error() {
+                    LiteralValue::Error(error)
                 } else {
                     let mut data = Vec::with_capacity(rows);
+                    let mut since_poll = RangeView::WALK_POLL_CELLS;
                     for row_idx in 0..rows {
+                        if let Err(cancelled) = rv.poll_walk(&mut since_poll) {
+                            return LiteralValue::Error(cancelled);
+                        }
+                        since_poll += cols.max(1);
                         let mut row = Vec::with_capacity(cols);
                         for col_idx in 0..cols {
                             row.push(rv.get_cell(row_idx, col_idx));
@@ -280,6 +363,7 @@ pub enum EvaluatedArg<'a> {
     Range(Box<dyn Range>),
 }
 
+#[derive(Clone, Copy)]
 enum ArgumentExpr<'a> {
     Ast(&'a ASTNode),
     Arena {
@@ -292,31 +376,88 @@ enum ArgumentExpr<'a> {
 pub struct ArgumentHandle<'a, 'b> {
     expr: ArgumentExpr<'a>,
     interp: &'a Interpreter<'b>,
+    caches: std::cell::OnceCell<Box<ArgumentCaches<'b>>>,
+    /// Validation and builtin evaluation both read arguments. Memoization keeps
+    /// nested calls linear instead of re-evaluating a leaf 2^depth times.
+    /// Handles are per-call/per-evaluation; value_with_env deliberately bypasses
+    /// this memo because its local environment may change.
+    /// Scalar results/errors are hot; AST/reference/resolution caches stay cold.
+    cached_value: std::cell::OnceCell<MemoizedValue<'b>>,
+}
+
+/// Keep the common scalar memo inline without paying for RangeView in every handle.
+/// Fixed variants mark handles created by [`ArgumentHandle::with_fixed_value`] so
+/// resolution/range accessors honor the fixed value without re-evaluating `expr`
+/// or allocating `ArgumentCaches` on the scalar hot path.
+enum MemoizedValue<'b> {
+    Scalar(LiteralValue, Option<crate::format::FormatId>),
+    Other(Box<CalcValue<'b>>),
+    Err(ExcelError),
+    FixedScalar(LiteralValue, Option<crate::format::FormatId>),
+    FixedOther(Box<CalcValue<'b>>),
+    FixedErr(ExcelError),
+}
+
+impl<'b> MemoizedValue<'b> {
+    fn from_result(result: Result<CalcValue<'b>, ExcelError>) -> Self {
+        match result {
+            Ok(CalcValue::Scalar(value)) => Self::Scalar(value, None),
+            Ok(CalcValue::AnnotatedScalar(value, format)) => Self::Scalar(value, Some(format)),
+            Ok(other) => Self::Other(Box::new(other)),
+            Err(error) => Self::Err(error),
+        }
+    }
+
+    fn from_fixed_result(result: Result<CalcValue<'b>, ExcelError>) -> Self {
+        match result {
+            Ok(CalcValue::Scalar(value)) => Self::FixedScalar(value, None),
+            Ok(CalcValue::AnnotatedScalar(value, format)) => Self::FixedScalar(value, Some(format)),
+            Ok(other) => Self::FixedOther(Box::new(other)),
+            Err(error) => Self::FixedErr(error),
+        }
+    }
+
+    fn to_result(&self) -> Result<CalcValue<'b>, ExcelError> {
+        match self {
+            Self::Scalar(value, None) | Self::FixedScalar(value, None) => {
+                Ok(CalcValue::Scalar(value.clone()))
+            }
+            Self::Scalar(value, Some(format)) | Self::FixedScalar(value, Some(format)) => {
+                Ok(CalcValue::AnnotatedScalar(value.clone(), *format))
+            }
+            Self::Other(value) | Self::FixedOther(value) => Ok((**value).clone()),
+            Self::Err(error) | Self::FixedErr(error) => Err(error.clone()),
+        }
+    }
+
+    fn is_fixed(&self) -> bool {
+        matches!(
+            self,
+            Self::FixedScalar(_, _) | Self::FixedOther(_) | Self::FixedErr(_)
+        )
+    }
+}
+
+#[derive(Default)]
+struct ArgumentCaches<'b> {
     cached_ast: std::cell::OnceCell<ASTNode>,
     cached_ref: std::cell::OnceCell<ReferenceType>,
     cached_reference_or_value:
         std::cell::OnceCell<Result<crate::function::FunctionResolution<'b>, ExcelError>>,
     cached_resolved: std::cell::OnceCell<Result<ResolvedArgument<'b>, ExcelError>>,
-    /// Memoized result of [`Self::value`]. `Function::dispatch` evaluates
-    /// every argument once during schema validation and the function's `eval`
-    /// evaluates it again — without this cache that re-entry compounds to
-    /// 2^depth evaluations of the innermost node for nested non-short-circuit
-    /// calls (measured: depth 12 ⇒ 4096 evaluations). The handle is created
-    /// per call site and per evaluation, so the memo can never go stale
-    /// across recalcs. `value_with_env` is intentionally NOT memoized (the
-    /// local env changes the result).
-    cached_value: std::cell::OnceCell<Result<crate::traits::CalcValue<'b>, ExcelError>>,
 }
 
 impl<'a, 'b> ArgumentHandle<'a, 'b> {
+    fn caches(&self) -> &ArgumentCaches<'b> {
+        self.caches
+            .get_or_init(|| Box::new(ArgumentCaches::default()))
+    }
+
     pub(crate) fn new(node: &'a ASTNode, interp: &'a Interpreter<'b>) -> Self {
         Self {
             expr: ArgumentExpr::Ast(node),
             interp,
-            cached_ast: std::cell::OnceCell::new(),
-            cached_ref: std::cell::OnceCell::new(),
-            cached_reference_or_value: std::cell::OnceCell::new(),
-            cached_resolved: std::cell::OnceCell::new(),
+            caches: std::cell::OnceCell::new(),
             cached_value: std::cell::OnceCell::new(),
         }
     }
@@ -334,10 +475,62 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 sheet_registry,
             },
             interp,
-            cached_ast: std::cell::OnceCell::new(),
-            cached_ref: std::cell::OnceCell::new(),
-            cached_reference_or_value: std::cell::OnceCell::new(),
-            cached_resolved: std::cell::OnceCell::new(),
+            caches: std::cell::OnceCell::new(),
+            cached_value: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// A handle for the same argument expression whose value is fixed to
+    /// `value`: one element of an argument an elementwise call is lifted over.
+    /// Value- and range-based accessors observe `value` rather than
+    /// re-evaluating the written expression; explicit expression/reference
+    /// accessors (`as_reference`, `value_with_env`, `implicit_intersection`,
+    /// `inline_array_literal`) still inspect the written expression.
+    pub(crate) fn with_fixed_value(
+        &self,
+        value: Result<CalcValue<'b>, ExcelError>,
+    ) -> ArgumentHandle<'a, 'b> {
+        let handle = ArgumentHandle {
+            expr: self.expr,
+            interp: self.interp,
+            caches: std::cell::OnceCell::new(),
+            cached_value: std::cell::OnceCell::new(),
+        };
+        let _ = handle
+            .cached_value
+            .set(MemoizedValue::from_fixed_result(value));
+        handle
+    }
+
+    /// A handle for the same argument expression with its scalar value
+    /// pre-memoized (not overridden): `value()` reuses `value` without
+    /// re-evaluating the expression, while reference- and range-based
+    /// accessors still resolve the written expression. Used for non-lifted
+    /// arguments inside elementwise lifting.
+    pub(crate) fn with_cached_value(
+        &self,
+        value: Result<CalcValue<'b>, ExcelError>,
+    ) -> ArgumentHandle<'a, 'b> {
+        let handle = ArgumentHandle {
+            expr: self.expr,
+            interp: self.interp,
+            caches: std::cell::OnceCell::new(),
+            cached_value: std::cell::OnceCell::new(),
+        };
+        let _ = handle.cached_value.set(MemoizedValue::from_result(value));
+        handle
+    }
+
+    #[inline]
+    fn is_fixed_value(&self) -> bool {
+        self.cached_value.get().is_some_and(MemoizedValue::is_fixed)
+    }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            expr: self.expr,
+            interp: self.interp,
+            caches: std::cell::OnceCell::new(),
             cached_value: std::cell::OnceCell::new(),
         }
     }
@@ -364,6 +557,327 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// An explicit empty slot or a reference to an omitted LAMBDA parameter.
+    pub(crate) fn is_omitted_slot(&self) -> bool {
+        if self.is_omitted() {
+            return true;
+        }
+        let env = self.interp.local_env();
+        if env.is_empty() {
+            return false;
+        }
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                &node.node_type,
+                ASTNodeType::Reference {
+                    reference: ReferenceType::NamedRange(name),
+                    ..
+                } if env.is_omitted(name)
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(crate::engine::arena::AstNodeData::Reference { ref_type, .. })
+                    if matches!(
+                        data_store.compact_ref(*ref_type),
+                        crate::engine::arena::CompactRefType::NamedRange(name)
+                            if env.is_omitted(data_store.resolve_ast_string(*name))
+                    )
+            ),
+        }
+    }
+
+    pub(crate) fn invoke_callable(
+        &self,
+        name: &str,
+        callable: &dyn CustomCallable,
+        args: &[LiteralValue],
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        self.interp.invoke_callable(name, callable, args)
+    }
+
+    /// The reference this argument spells directly, found without evaluating
+    /// anything: a cell or range reference, a defined name, or a LET/LAMBDA
+    /// local bound to a range. `None` for a computed argument (a function
+    /// call, an operator, a literal) and for a reference that fails to
+    /// resolve.
+    ///
+    /// This is not [`Self::as_reference`]: its arena arm resolves through
+    /// `reference_for_eval`, which evaluates a `Function` or `BinaryOp` node
+    /// (such as `OFFSET(...)` or `A1:A3*1`), and its AST arm returns the
+    /// written reference without the current family offset. Here the node kind
+    /// is checked first, so nothing is evaluated, and a bare reference resolves
+    /// the same way on the AST and arena paths.
+    pub(crate) fn bare_reference(&self) -> Option<ReferenceType> {
+        let is_reference = match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(node.node_type, ASTNodeType::Reference { .. }),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(crate::engine::arena::AstNodeData::Reference { .. })
+            ),
+        };
+        if !is_reference {
+            return None;
+        }
+        self.as_reference_or_eval().ok()
+    }
+
+    pub(crate) fn has_reference_operator(&self) -> bool {
+        use crate::engine::arena::AstNodeData;
+        use formualizer_parse::BinaryOperator::{Intersection, Union};
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                node.node_type,
+                ASTNodeType::BinaryOp {
+                    op: Intersection | Union,
+                    ..
+                }
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(AstNodeData::BinaryOp {
+                    operator: Intersection | Union,
+                    ..
+                })
+            ),
+        }
+    }
+
+    /// Resolve explicit reference operators without materializing their areas.
+    pub(crate) fn operator_areas(&self) -> Option<Result<Vec<ReferenceType>, ExcelError>> {
+        use crate::engine::arena::AstNodeData;
+        use formualizer_parse::BinaryOperator::{Intersection, Union};
+        let (op, left, right) = match &self.expr {
+            ArgumentExpr::Ast(node) => match &node.node_type {
+                ASTNodeType::BinaryOp {
+                    op: op @ (Intersection | Union),
+                    left,
+                    right,
+                } => (
+                    *op,
+                    Self::new(left, self.interp),
+                    Self::new(right, self.interp),
+                ),
+                _ => return None,
+            },
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => {
+                let AstNodeData::BinaryOp {
+                    operator: op @ (Intersection | Union),
+                    left_id,
+                    right_id,
+                } = data_store.get_node(*id)?
+                else {
+                    return None;
+                };
+                (
+                    *op,
+                    Self::new_arena(*left_id, self.interp, data_store, sheet_registry),
+                    Self::new_arena(*right_id, self.interp, data_store, sheet_registry),
+                )
+            }
+        };
+        Some(Self::apply_reference_operator(op, &left, &right))
+    }
+
+    pub(crate) fn apply_reference_operator(
+        op: formualizer_parse::BinaryOperator,
+        left: &Self,
+        right: &Self,
+    ) -> Result<Vec<ReferenceType>, ExcelError> {
+        let resolve = |arg: &Self| {
+            arg.operator_areas()
+                .unwrap_or_else(|| arg.as_reference_or_eval().map(|reference| vec![reference]))
+        };
+        let mut left_areas = resolve(left)?;
+        let right_areas = resolve(right)?;
+        let budget = left.interp.context.materialized_array_cells();
+        if op == formualizer_parse::BinaryOperator::Union {
+            if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+                left_areas.len().saturating_add(right_areas.len()),
+                1,
+                budget,
+            ) {
+                return Err(error);
+            }
+            left_areas.extend(right_areas);
+            return Ok(left_areas);
+        }
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            left_areas.len(),
+            right_areas.len(),
+            budget,
+        ) {
+            return Err(error);
+        }
+        let mut intersections = Vec::new();
+        for a in &left_areas {
+            for b in &right_areas {
+                if let Some(area) =
+                    crate::reference::intersect_references(a, b, left.interp.current_sheet())?
+                {
+                    intersections.push(area);
+                }
+            }
+        }
+        if intersections.is_empty() {
+            return Err(ExcelError::new(ExcelErrorKind::Null));
+        }
+        Ok(intersections)
+    }
+
+    pub(crate) fn reduction_areas(&self) -> Option<Result<Vec<ReferenceType>, ExcelError>> {
+        if let Some(areas) = self.operator_areas() {
+            return Some(areas.and_then(|areas| {
+                let mut expanded = Vec::new();
+                for reference in areas {
+                    if let Some(areas) = self.three_dimensional_areas(&reference) {
+                        expanded.extend(areas?);
+                    } else {
+                        expanded.push(reference);
+                    }
+                }
+                Ok(expanded)
+            }));
+        }
+        let is_3d = match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                node.node_type,
+                ASTNodeType::Reference {
+                    reference: ReferenceType::Cell3D { .. } | ReferenceType::Range3D { .. },
+                    ..
+                }
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => {
+                use crate::engine::arena::{AstNodeData, CompactRefType};
+                matches!(data_store.get_node(*id),
+                    Some(AstNodeData::Reference { ref_type, .. })
+                        if matches!(data_store.compact_ref(*ref_type), CompactRefType::Cell3D { .. } | CompactRefType::Range3D { .. }))
+            }
+        };
+        if is_3d {
+            Some(self.as_reference_or_eval().and_then(|reference| {
+                self.three_dimensional_areas(&reference)
+                    .expect("3D reference")
+            }))
+        } else {
+            None
+        }
+    }
+
+    fn three_dimensional_areas(
+        &self,
+        reference: &ReferenceType,
+    ) -> Option<Result<Vec<ReferenceType>, ExcelError>> {
+        match reference {
+            ReferenceType::Cell3D { .. } | ReferenceType::Range3D { .. } => {
+                Some(match &self.expr {
+                    ArgumentExpr::Arena { sheet_registry, .. } => {
+                        sheet_registry.reference_areas(reference)
+                    }
+                    ArgumentExpr::Ast(_) => self.interp.three_dimensional_areas(reference),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Inspect an actual registered function reference in a higher-order value
+    /// position. Ordinary argument evaluation and errors remain unchanged.
+    pub(crate) fn function_value_reference_intent(&self) -> Option<FunctionValueReferenceIntent> {
+        self.function_value_reference_intent_using(self.interp)
+    }
+
+    fn function_value_reference_intent_using(
+        &self,
+        interp: &crate::interpreter::Interpreter<'_>,
+    ) -> Option<FunctionValueReferenceIntent> {
+        let name = match &self.expr {
+            ArgumentExpr::Ast(node) => match &node.node_type {
+                ASTNodeType::Reference {
+                    reference: ReferenceType::NamedRange(name),
+                    ..
+                } => name.as_str(),
+                _ => return None,
+            },
+            ArgumentExpr::Arena { id, data_store, .. } => {
+                let crate::engine::arena::AstNodeData::Reference { ref_type, .. } =
+                    data_store.get_node(*id)?
+                else {
+                    return None;
+                };
+                let crate::engine::arena::CompactRefType::NamedRange(name) =
+                    data_store.compact_ref(*ref_type)
+                else {
+                    return None;
+                };
+                data_store.resolve_ast_string(*name)
+            }
+        };
+        if interp.has_local_name(name) {
+            return None;
+        }
+        let presence = interp
+            .context
+            .named_binding_presence(name, interp.current_sheet());
+        if presence == Some(true) {
+            return None;
+        }
+        let function = interp.ast_function_arc("", name)?;
+        Some(FunctionValueReferenceIntent {
+            function,
+            binding_absent: presence == Some(false),
+        })
+    }
+
+    /// Metadata query for an incrementally constructed lexical environment.
+    pub(crate) fn function_value_reference_intent_in_env(
+        &self,
+        env: &crate::interpreter::LocalEnv,
+    ) -> Option<FunctionValueReferenceIntent> {
+        self.function_value_reference_intent_using(&self.interp.with_local_env(env.clone()))
+    }
+
+    /// The spill rectangle of the anchor this argument names, as `ANCHORARRAY`
+    /// takes it: the argument must be written as a reference (a single cell,
+    /// a name, or a LET/LAMBDA local bound to one), and is resolved through
+    /// the same context hook as the `#` operator. Anything else is `#REF!`.
+    pub(crate) fn spill_reference(&self) -> Result<ReferenceType, ExcelError> {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => self.interp.ast_spill_reference(node),
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => self
+                .interp
+                .arena_spill_reference(*id, data_store, sheet_registry),
+        }
+    }
+
+    /// `@` applied to this argument, as the unary operator does: a written
+    /// reference intersects the formula cell; anything else is evaluated once
+    /// and reduced to one value. Evaluation failures propagate, as for `@`.
+    pub(crate) fn implicit_intersection(&self) -> Result<LiteralValue, ExcelError> {
+        let written_reference = match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(node.node_type, ASTNodeType::Reference { .. }),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(crate::engine::arena::AstNodeData::Reference { .. })
+            ),
+        };
+        // A LET local bound to a value is not a reference (`may_return_reference`).
+        if written_reference && self.may_return_reference() {
+            return Ok(match self.reference_for_eval() {
+                Ok(reference) => self.interp.implicit_intersection_from_reference(&reference),
+                Err(e) => LiteralValue::Error(e),
+            });
+        }
+        Ok(self.interp.eval_implicit_intersection_calc(self.value()?))
+    }
+
     /// Returns whether this argument resolves as a spreadsheet reference rather than a value.
     ///
     /// This uses the interpreter's reference-resolution path, so reference-returning functions
@@ -380,43 +894,99 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     pub(crate) fn may_return_reference(&self) -> bool {
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
-                ASTNodeType::Reference { reference, .. } => {
-                    !matches!(reference, ReferenceType::NamedRange(name) if self.interp.resolve_local_name(name).is_some())
-                }
-                ASTNodeType::BinaryOp { op, .. } => op == ":",
+                ASTNodeType::Reference { reference, .. } => match reference {
+                    // A local is a reference only when it was bound to one.
+                    ReferenceType::NamedRange(name)
+                        if self.interp.resolve_local_name(name).is_some() =>
+                    {
+                        self.interp.resolve_local_bound_reference(name).is_some()
+                    }
+                    _ => true,
+                },
+                ASTNodeType::BinaryOp { op, .. } => matches!(
+                    *op,
+                    formualizer_parse::BinaryOperator::Range
+                        | formualizer_parse::BinaryOperator::Intersection
+                ),
+                ASTNodeType::UnaryOp { op, .. } => *op == formualizer_parse::UnaryOperator::Spill,
                 ASTNodeType::Function { name, .. } => self
                     .interp
-                    .context
-                    .function_capabilities("", name)
+                    .ast_function_capabilities(name)
                     .is_some_and(|caps| caps.contains(crate::function::FnCaps::RETURNS_REFERENCE)),
                 _ => false,
             },
             ArgumentExpr::Arena { id, data_store, .. } => match data_store.get_node(*id) {
-                Some(crate::engine::arena::AstNodeData::Reference { ref_type, .. }) => !matches!(
-                    ref_type,
-                    crate::engine::arena::CompactRefType::NamedRange(name_id)
-                        if self
-                            .interp
-                            .resolve_local_name(data_store.resolve_ast_string(*name_id))
-                            .is_some()
-                ),
-                Some(crate::engine::arena::AstNodeData::BinaryOp { op_id, .. }) => {
-                    data_store.resolve_ast_string(*op_id) == ":"
+                Some(crate::engine::arena::AstNodeData::Reference { ref_type, .. }) => {
+                    let ref_type = data_store.compact_ref(*ref_type);
+                    match ref_type {
+                        // Same rule as the AST branch above.
+                        crate::engine::arena::CompactRefType::NamedRange(name_id)
+                            if self
+                                .interp
+                                .resolve_local_name(data_store.resolve_ast_string(*name_id))
+                                .is_some() =>
+                        {
+                            self.interp
+                                .resolve_local_bound_reference(
+                                    data_store.resolve_ast_string(*name_id),
+                                )
+                                .is_some()
+                        }
+                        _ => true,
+                    }
+                }
+                Some(crate::engine::arena::AstNodeData::BinaryOp { operator, .. }) => {
+                    matches!(
+                        *operator,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    )
+                }
+                Some(crate::engine::arena::AstNodeData::UnaryOp { operator, .. }) => {
+                    *operator == formualizer_parse::UnaryOperator::Spill
                 }
                 Some(crate::engine::arena::AstNodeData::Function { name_id, .. }) => self
                     .interp
-                    .context
-                    .function_capabilities("", data_store.resolve_ast_string(*name_id))
+                    .arena_function_capabilities(*name_id, data_store)
                     .is_some_and(|caps| caps.contains(crate::function::FnCaps::RETURNS_REFERENCE)),
                 _ => false,
             },
         }
     }
 
+    /// Calling cell, including when reference dispatch has no cell in its function context.
+    pub(crate) fn formula_cell(&self) -> Option<CellRef> {
+        self.interp.current_cell()
+    }
+
     pub fn value(&self) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        self.cached_value
-            .get_or_init(|| self.compute_value())
-            .clone()
+        let result = self
+            .cached_value
+            .get_or_init(|| MemoizedValue::from_result(self.compute_value()))
+            .to_result();
+        if let Some(collector) = self.interp.diagnostics {
+            collector.input(&result);
+        }
+        result
+    }
+
+    /// Inspect a spreadsheet error regardless of whether evaluation returned it
+    /// as a value or as an error. Operation failures must remain failures.
+    ///
+    /// This boundary is opt-in: ordinary value consumers (including N/T) retain
+    /// their existing propagation behavior.
+    pub(crate) fn value_for_error_inspection(&self) -> Result<LiteralValue, ExcelError> {
+        let value = match self.value() {
+            Ok(value) => value.into_literal(),
+            Err(error) if is_spreadsheet_error(&error) => LiteralValue::Error(error),
+            Err(error) => return Err(error),
+        };
+        if let LiteralValue::Error(error) = &value
+            && !is_spreadsheet_error(error)
+        {
+            return Err(error.clone());
+        }
+        Ok(value)
     }
 
     /// Resolves a scalar that is about to be coerced to text.
@@ -453,7 +1023,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 ASTNodeType::Omitted => {
                     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)))
                 }
-                _ => self.interp.evaluate_ast(node),
+                _ => self.interp.evaluate_ast_uncached(node),
             },
             ArgumentExpr::Arena {
                 id,
@@ -467,7 +1037,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)))
                 } else {
                     self.interp
-                        .evaluate_arena_ast(*id, data_store, sheet_registry)
+                        .evaluate_arena_ast_inner(*id, data_store, sheet_registry)
                 }
             }
         }
@@ -478,13 +1048,13 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         env: crate::interpreter::LocalEnv,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let scoped = self.interp.with_local_env(env);
-        match &self.expr {
+        let result = match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Literal(v) => Ok(crate::traits::CalcValue::Scalar(v.clone())),
                 ASTNodeType::Omitted => {
                     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)))
                 }
-                _ => scoped.evaluate_ast(node),
+                _ => scoped.evaluate_ast_uncached(node),
             },
             ArgumentExpr::Arena {
                 id,
@@ -497,14 +1067,114 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 ) {
                     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)))
                 } else {
-                    scoped.evaluate_arena_ast(*id, data_store, sheet_registry)
+                    scoped.evaluate_arena_ast_inner(*id, data_store, sheet_registry)
                 }
             }
+        };
+        if let Some(collector) = self.interp.diagnostics {
+            collector.input(&result);
         }
+        result
     }
 
     pub fn current_env(&self) -> crate::interpreter::LocalEnv {
         self.interp.local_env().clone()
+    }
+
+    /// The spreadsheet reference this binding expression names, evaluated under
+    /// `env`, so a LET/LAMBDA local can keep the range it was bound to.
+    ///
+    /// Only syntactic reference expressions qualify: a computed value has no
+    /// reference to preserve, and a reference-returning function is left to the
+    /// ordinary by-ref path rather than evaluated a second time at bind time.
+    pub(crate) fn bound_reference_in_env(
+        &self,
+        env: &crate::interpreter::LocalEnv,
+    ) -> Option<ReferenceType> {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => match &node.node_type {
+                ASTNodeType::Reference { reference, .. } => {
+                    if let ReferenceType::NamedRange(name) = reference
+                        && let Some(binding) = env.lookup(name)
+                    {
+                        // Rebinding a local: carry its reference forward, if any.
+                        return match binding {
+                            crate::interpreter::LocalBinding::ValueWithReference {
+                                reference,
+                                ..
+                            } => Some(reference),
+                            _ => None,
+                        };
+                    }
+                    self.interp.reference_for_current_offset(reference).ok()
+                }
+                ASTNodeType::BinaryOp { op, .. }
+                    if matches!(
+                        *op,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    ) =>
+                {
+                    self.interp
+                        .with_local_env(env.clone())
+                        .evaluate_ast_as_reference(node)
+                        .ok()
+                }
+                ASTNodeType::UnaryOp { op, expr }
+                    if *op == formualizer_parse::UnaryOperator::Spill =>
+                {
+                    self.interp
+                        .with_local_env(env.clone())
+                        .ast_spill_reference(expr)
+                        .ok()
+                }
+                _ => None,
+            },
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => match data_store.get_node(*id) {
+                Some(crate::engine::arena::AstNodeData::Reference { ref_type, .. }) => {
+                    let ref_type = data_store.compact_ref(*ref_type);
+                    if let crate::engine::arena::CompactRefType::NamedRange(name_id) = ref_type
+                        && let Some(binding) = env.lookup(data_store.resolve_ast_string(*name_id))
+                    {
+                        return match binding {
+                            crate::interpreter::LocalBinding::ValueWithReference {
+                                reference,
+                                ..
+                            } => Some(reference),
+                            _ => None,
+                        };
+                    }
+                    let reference =
+                        data_store.reconstruct_reference_type_for_eval(ref_type, sheet_registry);
+                    self.interp.reference_for_current_offset(&reference).ok()
+                }
+                Some(crate::engine::arena::AstNodeData::BinaryOp { operator, .. })
+                    if matches!(
+                        *operator,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    ) =>
+                {
+                    self.interp
+                        .with_local_env(env.clone())
+                        .evaluate_arena_ast_as_reference(*id, data_store, sheet_registry)
+                        .ok()
+                }
+                Some(crate::engine::arena::AstNodeData::UnaryOp { operator, expr_id })
+                    if *operator == formualizer_parse::UnaryOperator::Spill =>
+                {
+                    self.interp
+                        .with_local_env(env.clone())
+                        .arena_spill_reference(*expr_id, data_store, sheet_registry)
+                        .ok()
+                }
+                _ => None,
+            },
+        }
     }
 
     pub fn inline_array_literal(&self) -> Result<Option<Vec<Vec<LiteralValue>>>, ExcelError> {
@@ -539,14 +1209,57 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// Resolve a name that a LET/LAMBDA local may shadow, on the by-ref path.
+    ///
+    /// `Some(Ok(reference))` when the local was bound to a reference expression.
+    /// That includes a bare workbook defined name: a local bound to `K` carries
+    /// `NamedRange("K")`, and the consumer resolves that workbook name exactly as
+    /// it would resolve `K` written in place, whatever `K` is defined as.
+    /// `Some(Err(#VALUE!))` when the local was bound to a computed value, so the
+    /// consumer's own error path runs instead of the workbook-name route (which
+    /// would report the local's spelling as an undefined name). A consumer that
+    /// has a value fallback (MATCH) takes it; one that does not (OFFSET, ROW,
+    /// COLUMN) answers `#VALUE!`, as Excel does. `None` when the name is not
+    /// locally bound and the workbook-name route is correct.
+    ///
+    /// [`Self::reference_attempt`] and [`Self::may_return_reference`] apply the
+    /// same rule, so a reference-returning selector (`IF`, `CHOOSE`) passes a
+    /// range-bound local through as its range. A local bound to a computed value
+    /// stays on the value path everywhere, which keeps `=LET(p,FALSE,OR(p))` a
+    /// boolean.
+    fn local_named_reference(&self, name: &str) -> Option<Result<ReferenceType, ExcelError>> {
+        // `None` here sends the name down the ordinary workbook-name route.
+        self.interp.resolve_local_name(name)?;
+        Some(
+            self.interp
+                .resolve_local_bound_reference(name)
+                .ok_or_else(|| {
+                    ExcelError::new(ExcelErrorKind::Value)
+                        .with_message("LET/LAMBDA local is not a reference")
+                }),
+        )
+    }
+
     fn reference_for_eval(&self) -> Result<ReferenceType, ExcelError> {
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { reference, .. } => {
+                    // A LET/LAMBDA local shadows any workbook name of the same
+                    // spelling, so it must never take the named-range route.
+                    if let ReferenceType::NamedRange(name) = reference
+                        && let Some(local) = self.local_named_reference(name)
+                    {
+                        return local;
+                    }
                     self.interp.reference_for_current_offset(reference)
                 }
                 ASTNodeType::Function { .. } | ASTNodeType::BinaryOp { .. } => {
                     self.interp.evaluate_ast_as_reference(node)
+                }
+                ASTNodeType::UnaryOp { op, expr }
+                    if *op == formualizer_parse::UnaryOperator::Spill =>
+                {
+                    self.interp.ast_spill_reference(expr)
                 }
                 _ => Err(ExcelError::new(ExcelErrorKind::Ref)
                     .with_message("Expected a reference (by-ref argument)")),
@@ -561,6 +1274,14 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 })?;
                 match node {
                     crate::engine::arena::AstNodeData::Reference { ref_type, .. } => {
+                        let ref_type = data_store.compact_ref(*ref_type);
+                        // Same local-shadowing rule as the AST branch above.
+                        if let crate::engine::arena::CompactRefType::NamedRange(name_id) = ref_type
+                            && let Some(local) =
+                                self.local_named_reference(data_store.resolve_ast_string(*name_id))
+                        {
+                            return local;
+                        }
                         let reference = data_store
                             .reconstruct_reference_type_for_eval(ref_type, sheet_registry);
                         self.interp.reference_for_current_offset(&reference)
@@ -569,6 +1290,12 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     | crate::engine::arena::AstNodeData::BinaryOp { .. } => self
                         .interp
                         .evaluate_arena_ast_as_reference(*id, data_store, sheet_registry),
+                    crate::engine::arena::AstNodeData::UnaryOp { operator, expr_id }
+                        if *operator == formualizer_parse::UnaryOperator::Spill =>
+                    {
+                        self.interp
+                            .arena_spill_reference(*expr_id, data_store, sheet_registry)
+                    }
                     _ => Err(ExcelError::new(ExcelErrorKind::Ref)
                         .with_message("Expected a reference (by-ref argument)")),
                 }
@@ -586,13 +1313,12 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 };
                 if !self
                     .interp
-                    .context
-                    .function_capabilities("", name)
+                    .ast_function_capabilities(name)
                     .is_some_and(|caps| caps.contains(crate::function::FnCaps::RETURNS_REFERENCE))
                 {
                     return None;
                 }
-                let fun = match self.interp.context.get_function("", name) {
+                let fun = match self.interp.ast_function(name) {
                     Some(fun) => fun,
                     None => {
                         return Some(Err(ExcelError::new(ExcelErrorKind::Name)
@@ -608,7 +1334,14 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     None,
                     self.interp.current_sheet(),
                 );
-                Some(fun.resolve_reference_or_value(&handles, &ctx, &|| self.value()))
+                let _origin = self.interp.reference_diagnostic_scope();
+                Some(self.interp.diagnostic_dispatch(
+                    name,
+                    &*fun,
+                    fun.reports_known_limitations(),
+                    || fun.resolve_reference_or_value(&handles, &ctx, &|| self.value()),
+                    crate::operation_diagnostics::is_unimplemented_resolution,
+                ))
             }
             ArgumentExpr::Arena {
                 id,
@@ -629,13 +1362,12 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 let name = data_store.resolve_ast_string(*name_id);
                 if !self
                     .interp
-                    .context
-                    .function_capabilities("", name)
+                    .ast_function_capabilities(name)
                     .is_some_and(|caps| caps.contains(crate::function::FnCaps::RETURNS_REFERENCE))
                 {
                     return None;
                 }
-                let fun = match self.interp.context.get_function("", name) {
+                let fun = match self.interp.ast_function(name) {
                     Some(fun) => fun,
                     None => {
                         return Some(Err(ExcelError::new(ExcelErrorKind::Name)
@@ -661,7 +1393,14 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     None,
                     self.interp.current_sheet(),
                 );
-                Some(fun.resolve_reference_or_value(&handles, &ctx, &|| self.value()))
+                let _origin = self.interp.reference_diagnostic_scope();
+                Some(self.interp.diagnostic_dispatch(
+                    name,
+                    &*fun,
+                    fun.reports_known_limitations(),
+                    || fun.resolve_reference_or_value(&handles, &ctx, &|| self.value()),
+                    crate::operation_diagnostics::is_unimplemented_resolution,
+                ))
             }
         }
     }
@@ -671,23 +1410,34 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { reference, .. } => {
                     // A LET/LAMBDA local shadows any workbook name of the same
-                    // spelling; locals only resolve on the value path, so a
-                    // bound name must not be sent down the named-range route.
+                    // spelling, so it never takes the named-range route. A
+                    // local bound to a range is that range; any other local
+                    // resolves on the value path.
                     if let ReferenceType::NamedRange(name) = reference
                         && self.interp.resolve_local_name(name).is_some()
                     {
-                        return None;
+                        return self.interp.resolve_local_bound_reference(name).map(Ok);
                     }
                     Some(self.interp.reference_for_current_offset(reference))
                 }
-                ASTNodeType::BinaryOp { op, .. } if op == ":" => {
+                ASTNodeType::BinaryOp { op, .. }
+                    if matches!(
+                        *op,
+                        formualizer_parse::BinaryOperator::Range
+                            | formualizer_parse::BinaryOperator::Intersection
+                    ) =>
+                {
                     Some(self.interp.evaluate_ast_as_reference(node))
+                }
+                ASTNodeType::UnaryOp { op, expr }
+                    if *op == formualizer_parse::UnaryOperator::Spill =>
+                {
+                    Some(self.interp.ast_spill_reference(expr))
                 }
                 ASTNodeType::Function { name, .. }
                     if self
                         .interp
-                        .context
-                        .function_capabilities("", name)
+                        .ast_function_capabilities(name)
                         .is_some_and(|caps| {
                             caps.contains(crate::function::FnCaps::RETURNS_REFERENCE)
                         }) =>
@@ -711,21 +1461,25 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 };
                 match node {
                     crate::engine::arena::AstNodeData::Reference { ref_type, .. } => {
+                        let ref_type = data_store.compact_ref(*ref_type);
                         // Same local-shadowing rule as the AST branch above.
                         if let crate::engine::arena::CompactRefType::NamedRange(name_id) = ref_type
-                            && self
-                                .interp
-                                .resolve_local_name(data_store.resolve_ast_string(*name_id))
-                                .is_some()
                         {
-                            return None;
+                            let name = data_store.resolve_ast_string(*name_id);
+                            if self.interp.resolve_local_name(name).is_some() {
+                                return self.interp.resolve_local_bound_reference(name).map(Ok);
+                            }
                         }
                         let reference = data_store
                             .reconstruct_reference_type_for_eval(ref_type, sheet_registry);
                         Some(self.interp.reference_for_current_offset(&reference))
                     }
-                    crate::engine::arena::AstNodeData::BinaryOp { op_id, .. }
-                        if data_store.resolve_ast_string(*op_id) == ":" =>
+                    crate::engine::arena::AstNodeData::BinaryOp { operator, .. }
+                        if matches!(
+                            *operator,
+                            formualizer_parse::BinaryOperator::Range
+                                | formualizer_parse::BinaryOperator::Intersection
+                        ) =>
                     {
                         Some(self.interp.evaluate_arena_ast_as_reference(
                             *id,
@@ -733,12 +1487,19 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                             sheet_registry,
                         ))
                     }
+                    crate::engine::arena::AstNodeData::UnaryOp { operator, expr_id }
+                        if *operator == formualizer_parse::UnaryOperator::Spill =>
+                    {
+                        Some(self.interp.arena_spill_reference(
+                            *expr_id,
+                            data_store,
+                            sheet_registry,
+                        ))
+                    }
                     crate::engine::arena::AstNodeData::Function { name_id, .. } => {
-                        let name = data_store.resolve_ast_string(*name_id);
                         if self
                             .interp
-                            .context
-                            .function_capabilities("", name)
+                            .arena_function_capabilities(*name_id, data_store)
                             .is_some_and(|caps| {
                                 caps.contains(crate::function::FnCaps::RETURNS_REFERENCE)
                             })
@@ -761,12 +1522,18 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     pub(crate) fn resolve_reference_or_value(
         &self,
     ) -> Result<crate::function::FunctionResolution<'b>, ExcelError> {
+        if self.is_fixed_value() {
+            return self.value().map(crate::function::FunctionResolution::Value);
+        }
         let resolved = self
+            .caches()
             .cached_reference_or_value
             .get_or_init(|| self.compute_reference_or_value())
             .clone();
         if let Ok(crate::function::FunctionResolution::Value(value)) = &resolved {
-            let _ = self.cached_value.set(Ok(value.clone()));
+            let _ = self
+                .cached_value
+                .set(MemoizedValue::from_result(Ok(value.clone())));
         }
         resolved
     }
@@ -778,6 +1545,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             return result;
         }
         if let Some(reference) = self.reference_attempt() {
+            if let Ok(ReferenceType::NamedRange(name)) = &reference
+                && let Some(value) = self.interp.evaluate_contextual_name(name)
+            {
+                return value.map(crate::function::FunctionResolution::Value);
+            }
             return Ok(match reference {
                 Ok(reference) => crate::function::FunctionResolution::Reference(reference),
                 Err(error) => crate::function::FunctionResolution::ReferenceError(error),
@@ -792,12 +1564,24 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// with `RETURNS_REFERENCE` first attempt reference evaluation, but fall back
     /// to their cached value when `eval_reference` returns `None`.
     pub(crate) fn resolve_once(&self) -> Result<ResolvedArgument<'b>, ExcelError> {
-        self.cached_resolved
+        let result = self
+            .caches()
+            .cached_resolved
             .get_or_init(|| self.compute_resolved_argument())
-            .clone()
+            .clone();
+        if let Some(collector) = self.interp.diagnostics {
+            match &result {
+                Ok(ResolvedArgument::Range(_)) => collector.ambiguous_input(),
+                Ok(ResolvedArgument::Value(value)) => collector.input_value(value),
+                Ok(ResolvedArgument::ReferenceError(e)) | Err(e) => collector.input_error(e),
+            }
+        }
+        result
     }
 
+    /// Attaches the context's cancellation token and materialisation budget.
     pub(crate) fn with_context_cancel_token(&self, view: RangeView<'b>) -> RangeView<'b> {
+        let view = view.with_cell_budget(self.interp.context.materialized_array_cells());
         match self.interp.context.cancellation_token() {
             Some(token) => view.with_cancel_token(Some(token)),
             None => view,
@@ -805,13 +1589,25 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     }
 
     fn compute_resolved_argument(&self) -> Result<ResolvedArgument<'b>, ExcelError> {
+        if !self.is_fixed_value()
+            && let ArgumentExpr::Arena { id, data_store, .. } = &self.expr
+            && let Some(result) = self.interp.resolve_arena_argument_range(*id, data_store)
+        {
+            return match result {
+                Ok(view) => Ok(ResolvedArgument::Range(
+                    self.with_context_cancel_token(view),
+                )),
+                Err(error) if error.kind == ExcelErrorKind::Cancelled => Err(error),
+                Err(error) => Ok(ResolvedArgument::ReferenceError(error)),
+            };
+        }
         let value = match self.resolve_reference_or_value()? {
             crate::function::FunctionResolution::Reference(reference) => {
-                return match self
-                    .interp
-                    .context
-                    .resolve_range_view(&reference, self.interp.current_sheet())
-                {
+                return match self.interp.context.resolve_range_view_at(
+                    &reference,
+                    self.interp.current_sheet(),
+                    self.interp.current_cell(),
+                ) {
                     Ok(view) => Ok(ResolvedArgument::Range(
                         self.with_context_cancel_token(view),
                     )),
@@ -834,7 +1630,8 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
             CalcValue::Range(view) => Ok(ResolvedArgument::Range(
                 self.with_context_cancel_token(view),
             )),
-            CalcValue::Scalar(LiteralValue::Array(rows)) => {
+            CalcValue::Scalar(LiteralValue::Array(rows))
+            | CalcValue::AnnotatedScalar(LiteralValue::Array(rows), _) => {
                 let view = RangeView::try_from_owned_rows(
                     rows,
                     self.interp.context.date_system(),
@@ -846,17 +1643,49 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// `#NUM!` when a `rows x cols` copy exceeds the context's materialisation
+    /// budget.
+    fn check_materialized_cells(&self, rows: usize, cols: usize) -> Result<(), ExcelError> {
+        match crate::engine::resource_ledger::materialized_cells_exceed(
+            rows,
+            cols,
+            self.interp.context.materialized_array_cells(),
+        ) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub fn range(&self) -> Result<Box<dyn Range>, ExcelError> {
+        if let Some(collector) = self.interp.diagnostics {
+            collector.ambiguous_input();
+        }
+        if self.is_fixed_value() {
+            let view = self.range_view()?;
+            let (rows, cols) = view.dims();
+            self.check_materialized_cells(rows, cols)?;
+            let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
+            view.for_each_row(&mut |row| {
+                let row_data: Vec<LiteralValue> = (0..cols)
+                    .map(|c| row.get(c).cloned().unwrap_or(LiteralValue::Empty))
+                    .collect();
+                out.push(row_data);
+                Ok(())
+            })?;
+            return Ok(Box::new(InMemoryRange::new(out)));
+        }
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { reference, .. } => {
                     // Prefer RangeView since it has explicit current-sheet context.
                     let reference = self.interp.reference_for_current_offset(reference)?;
-                    let view = self
-                        .interp
-                        .context
-                        .resolve_range_view(&reference, self.interp.current_sheet())?;
+                    let view = self.interp.context.resolve_range_view_at(
+                        &reference,
+                        self.interp.current_sheet(),
+                        self.interp.current_cell(),
+                    )?;
                     let (rows, cols) = view.dims();
+                    self.check_materialized_cells(rows, cols)?;
                     let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
                     view.for_each_row(&mut |row| {
                         let row_data: Vec<LiteralValue> = (0..cols)
@@ -869,11 +1698,13 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 }
                 ASTNodeType::Function { .. } | ASTNodeType::BinaryOp { .. } => {
                     let reference = self.reference_for_eval()?;
-                    let view = self
-                        .interp
-                        .context
-                        .resolve_range_view(&reference, self.interp.current_sheet())?;
+                    let view = self.interp.context.resolve_range_view_at(
+                        &reference,
+                        self.interp.current_sheet(),
+                        self.interp.current_cell(),
+                    )?;
                     let (rows, cols) = view.dims();
+                    self.check_materialized_cells(rows, cols)?;
                     let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
                     view.for_each_row(&mut |row| {
                         let row_data: Vec<LiteralValue> = (0..cols)
@@ -889,7 +1720,8 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     for row in rows {
                         let mut materialized_row = Vec::new();
                         for cell in row {
-                            materialized_row.push(self.interp.evaluate_ast(cell)?.into_literal());
+                            materialized_row
+                                .push(self.interp.evaluate_ast_uncached(cell)?.into_literal());
                         }
                         materialized.push(materialized_row);
                     }
@@ -908,11 +1740,13 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     | crate::engine::arena::AstNodeData::Function { .. }
                     | crate::engine::arena::AstNodeData::BinaryOp { .. } => {
                         let reference = self.reference_for_eval()?;
-                        let view = self
-                            .interp
-                            .context
-                            .resolve_range_view(&reference, self.interp.current_sheet())?;
+                        let view = self.interp.context.resolve_range_view_at(
+                            &reference,
+                            self.interp.current_sheet(),
+                            self.interp.current_cell(),
+                        )?;
                         let (rows, cols) = view.dims();
+                        self.check_materialized_cells(rows, cols)?;
                         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
                         view.for_each_row(&mut |row| {
                             let row_data: Vec<LiteralValue> = (0..cols)
@@ -940,7 +1774,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                                     ExcelError::new(ExcelErrorKind::Value)
                                         .with_message("Invalid array")
                                 })?;
-                                let v = self.interp.evaluate_arena_ast(
+                                let v = self.interp.evaluate_arena_ast_inner(
                                     elem_id,
                                     data_store,
                                     self.sheet_registry(),
@@ -1051,6 +1885,29 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// Resolve an array argument whose shape must align with the result of
+    /// an elementwise expression, including the blank tail of a whole axis.
+    pub(crate) fn range_view_or_scalar_with_sheet_bounds(
+        &self,
+    ) -> Result<RangeView<'b>, ExcelError> {
+        if self.may_return_reference()
+            && let crate::function::FunctionResolution::Reference(reference) =
+                self.resolve_reference_or_value()?
+            && let Some(bounded) = crate::reference::bounded_whole_axis(
+                &reference,
+                Some(self.interp.context.materialized_array_cells()),
+            )
+        {
+            let view = self.interp.context.resolve_range_view_at(
+                &bounded,
+                self.interp.current_sheet(),
+                self.interp.current_cell(),
+            )?;
+            return Ok(self.with_context_cancel_token(view));
+        }
+        self.range_view_or_scalar()
+    }
+
     pub fn value_or_range(&self) -> Result<EvaluatedArg<'_>, ExcelError> {
         self.range().map(EvaluatedArg::Range).or_else(|_| {
             self.value()
@@ -1065,17 +1922,35 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     pub fn lazy_values_owned(
         &'a self,
     ) -> Result<Box<dyn Iterator<Item = LiteralValue> + 'a>, ExcelError> {
-        match &self.expr {
-            ArgumentExpr::Ast(node) => match &node.node_type {
-                ASTNodeType::Reference { .. } => {
-                    let view = self.range_view()?;
-                    let mut values: Vec<LiteralValue> = Vec::new();
-                    view.for_each_cell(&mut |v| {
-                        values.push(v.clone());
+        // Reference-shaped syntax usually names a range, but a bare LET/LAMBDA
+        // local has the same syntax and may be bound to a scalar. Resolve once
+        // and stream whichever shape came back instead of insisting on a range.
+        fn resolved_values<'a, 'b>(
+            handle: &'a ArgumentHandle<'a, 'b>,
+        ) -> Result<Box<dyn Iterator<Item = LiteralValue> + 'a>, ExcelError> {
+            match handle.resolve_once()? {
+                ResolvedArgument::Range(view) => {
+                    let mut values = Vec::new();
+                    view.for_each_cell(&mut |value| {
+                        values.push(value.clone());
                         Ok(())
                     })?;
                     Ok(Box::new(values.into_iter()))
                 }
+                ResolvedArgument::ReferenceError(error) => Err(error),
+                ResolvedArgument::Value(value) => {
+                    Ok(Box::new(std::iter::once(value.into_literal())))
+                }
+            }
+        }
+
+        if self.is_fixed_value() {
+            return resolved_values(self);
+        }
+
+        match &self.expr {
+            ArgumentExpr::Ast(node) => match &node.node_type {
+                ASTNodeType::Reference { .. } => resolved_values(self),
                 ASTNodeType::Array(rows) => {
                     struct ArrayEvalIter<'a, 'b> {
                         rows: &'a [Vec<ASTNode>],
@@ -1104,7 +1979,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                             }
                             self.r = r;
                             self.c = c;
-                            match self.interp.evaluate_ast(node) {
+                            match self.interp.evaluate_ast_uncached(node) {
                                 Ok(cv) => Some(cv.into_literal()),
                                 Err(e) => Some(LiteralValue::Error(e)),
                             }
@@ -1134,15 +2009,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 })?;
 
                 match node {
-                    crate::engine::arena::AstNodeData::Reference { .. } => {
-                        let view = self.range_view()?;
-                        let mut values: Vec<LiteralValue> = Vec::new();
-                        view.for_each_cell(&mut |v| {
-                            values.push(v.clone());
-                            Ok(())
-                        })?;
-                        Ok(Box::new(values.into_iter()))
-                    }
+                    crate::engine::arena::AstNodeData::Reference { .. } => resolved_values(self),
                     crate::engine::arena::AstNodeData::Array { .. } => {
                         let (rows, cols, elements) =
                             data_store.get_array_elems(*id).ok_or_else(|| {
@@ -1163,7 +2030,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                             fn next(&mut self) -> Option<Self::Item> {
                                 let id = self.elements.get(self.idx).copied()?;
                                 self.idx += 1;
-                                match self.interp.evaluate_arena_ast(
+                                match self.interp.evaluate_arena_ast_inner(
                                     id,
                                     self.data_store,
                                     self.sheet_registry,
@@ -1185,14 +2052,51 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         Ok(Box::new(it))
                     }
                     _ => {
-                        let v = self
-                            .interp
-                            .evaluate_arena_ast(*id, data_store, sheet_registry)?;
+                        let v = self.interp.evaluate_arena_ast_inner(
+                            *id,
+                            data_store,
+                            sheet_registry,
+                        )?;
                         Ok(Box::new(std::iter::once(v.into_literal())))
                     }
                 }
             }
         }
+    }
+
+    pub(crate) fn is_numeric_literal(&self) -> bool {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                node.node_type,
+                ASTNodeType::Literal(LiteralValue::Number(_))
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(crate::engine::arena::AstNodeData::Literal(_))
+            ),
+        }
+    }
+
+    pub(crate) fn evaluate_cell_formula_with_row_offset(
+        &self,
+        ast: &ASTNode,
+        sheet: &str,
+        cell: CellRef,
+        row_offset: usize,
+    ) -> Result<LiteralValue, ExcelError> {
+        let shifted = crate::Coord::try_new(
+            cell.coord.row() + row_offset as u32,
+            cell.coord.col(),
+            false,
+            false,
+        )
+        .map_err(|_| ExcelError::new(ExcelErrorKind::Ref))?;
+        let interp = self
+            .interp
+            .inline_cell_interpreter(sheet, CellRef::new(cell.sheet_id, shifted));
+        interp
+            .evaluate_ast_with_offset(ast, row_offset as i64, 0)
+            .map(CalcValue::into_literal)
     }
 
     pub fn ast(&self) -> &ASTNode {
@@ -1202,7 +2106,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 id,
                 data_store,
                 sheet_registry,
-            } => self.cached_ast.get_or_init(|| {
+            } => self.caches().cached_ast.get_or_init(|| {
                 data_store
                     .retrieve_ast(*id, sheet_registry)
                     .unwrap_or_else(|| ASTNode {
@@ -1222,13 +2126,22 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     pub fn as_reference(&self) -> Result<&ReferenceType, ExcelError> {
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
-                ASTNodeType::Reference { reference, .. } => Ok(reference),
+                ASTNodeType::Reference { reference, .. } => {
+                    // Same local-shadowing rule as `reference_for_eval`.
+                    if let ReferenceType::NamedRange(name) = reference
+                        && let Some(local) = self.local_named_reference(name)
+                    {
+                        let bound = local?;
+                        return Ok(self.caches().cached_ref.get_or_init(|| bound));
+                    }
+                    Ok(reference)
+                }
                 _ => Err(ExcelError::new(ExcelErrorKind::Ref)
                     .with_message("Expected a reference (by-ref argument)")),
             },
             ArgumentExpr::Arena { .. } => {
                 let reference = self.reference_for_eval()?;
-                Ok(self.cached_ref.get_or_init(|| reference))
+                Ok(self.caches().cached_ref.get_or_init(|| reference))
             }
         }
     }
@@ -1239,10 +2152,21 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { reference, .. } => {
+                    // Same local-shadowing rule as `reference_for_eval`.
+                    if let ReferenceType::NamedRange(name) = reference
+                        && let Some(local) = self.local_named_reference(name)
+                    {
+                        return local;
+                    }
                     self.interp.reference_for_current_offset(reference)
                 }
                 ASTNodeType::Function { .. } | ASTNodeType::BinaryOp { .. } => {
                     self.interp.evaluate_ast_as_reference(node)
+                }
+                ASTNodeType::UnaryOp { op, expr }
+                    if *op == formualizer_parse::UnaryOperator::Spill =>
+                {
+                    self.interp.ast_spill_reference(expr)
                 }
                 _ => Err(ExcelError::new(ExcelErrorKind::Ref)
                     .with_message("Argument is not a reference")),
@@ -1264,6 +2188,12 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     | crate::engine::arena::AstNodeData::BinaryOp { .. } => self
                         .interp
                         .evaluate_arena_ast_as_reference(*id, data_store, sheet_registry),
+                    crate::engine::arena::AstNodeData::UnaryOp { operator, expr_id }
+                        if *operator == formualizer_parse::UnaryOperator::Spill =>
+                    {
+                        self.interp
+                            .arena_spill_reference(*expr_id, data_store, sheet_registry)
+                    }
                     _ => Err(ExcelError::new(ExcelErrorKind::Ref)
                         .with_message("Argument is not a reference")),
                 }
@@ -1614,7 +2544,13 @@ pub trait FunctionProvider: Send + Sync {
 
     #[doc(hidden)]
     fn function_capabilities(&self, ns: &str, name: &str) -> Option<crate::function::FnCaps> {
-        self.get_function(ns, name).map(|function| function.caps())
+        self.get_function(ns, name).map(|function| {
+            crate::external_callbacks::metadata(
+                function.as_ref(),
+                crate::function::FnCaps::empty,
+                || function.caps(),
+            )
+        })
     }
 
     fn function_semantic_identity(
@@ -1628,6 +2564,24 @@ pub trait FunctionProvider: Send + Sync {
 }
 
 pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
+    /// Evaluator hook for scenarios generated by the native XLSX loader.
+    #[doc(hidden)]
+    fn evaluate_what_if_table(
+        &self,
+        _current_sheet: &str,
+        _header: &ReferenceType,
+        _substitutions: &[(ReferenceType, ReferenceType)],
+    ) -> Result<LiteralValue, ExcelError> {
+        Err(ExcelError::new(ExcelErrorKind::Name))
+    }
+
+    /// Optional request-event collector; does not certify retained-result coverage.
+    fn operation_diagnostic_collector(
+        &self,
+    ) -> Option<&crate::operation_diagnostics::OperationDiagnosticCollector> {
+        None
+    }
+
     /// Get access to the shared thread pool for parallel evaluation
     /// Returns None if parallel evaluation is disabled or unavailable
     fn thread_pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
@@ -1649,6 +2603,21 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         None
     }
 
+    /// Most cells a range or array value may have when it is materialised as
+    /// a dense array (`evaluation_budgets.scratch.materialized_array_cells`);
+    /// larger arrays evaluate to `#NUM!`. The default is 2^24 cells.
+    fn materialized_array_cells(&self) -> u64 {
+        crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS
+    }
+
+    /// Most UTF-8 bytes of text one array may hold while an operator or a
+    /// function builds it
+    /// (`evaluation_budgets.scratch.materialized_array_text_bytes`); an array
+    /// with more evaluates to `#NUM!`. The default is 256 MiB.
+    fn materialized_array_text_bytes(&self) -> u64 {
+        crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES
+    }
+
     /// Resolve a reference into a `RangeView` with clear bounds.
     /// Implementations should resolve un/partially bounded references using used-region.
     fn resolve_range_view<'c>(
@@ -1657,6 +2626,17 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         _current_sheet: &str,
     ) -> Result<RangeView<'c>, ExcelError> {
         Err(ExcelError::new(ExcelErrorKind::NImpl))
+    }
+
+    /// Resolve a reference into a `RangeView` with optional evaluating cell context
+    /// (used for table `#This Row` / `@` structured references).
+    fn resolve_range_view_at<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+        _current_cell: Option<crate::reference::CellRef>,
+    ) -> Result<RangeView<'c>, ExcelError> {
+        self.resolve_range_view(reference, current_sheet)
     }
 
     /// Resolve a single-cell reference as a scalar value.
@@ -1692,6 +2672,25 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         None
     }
 
+    /// A cell reference's value and format in one call: exactly
+    /// `resolve_cell_reference_value` then `resolve_cell_format` (the
+    /// default does that). Contexts that answer both from one lookup
+    /// override it; wrappers that record reads need not.
+    #[doc(hidden)]
+    fn resolve_cell_reference_value_formatted(
+        &self,
+        sheet: Option<&str>,
+        row: u32,
+        col: u32,
+        current_sheet: &str,
+    ) -> Result<(LiteralValue, Option<crate::format::FormatId>), ExcelError> {
+        let value = self.resolve_cell_reference_value(sheet, row, col, current_sheet)?;
+        Ok((
+            value,
+            self.resolve_cell_format(sheet, row, col, current_sheet),
+        ))
+    }
+
     /// Resolve an interned format id to its reported class.
     fn format_class(
         &self,
@@ -1716,6 +2715,29 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         crate::locale::Locale::invariant()
     }
 
+    /// The cell or range a defined name refers to, as seen from
+    /// `current_sheet`, with its sheet named; `None` for other names or when
+    /// unknown.
+    fn named_reference(&self, _name: &str, _current_sheet: &str) -> Option<ReferenceType> {
+        None
+    }
+
+    /// Metadata-only binding presence in the current sheet scope. None means
+    /// the resolver cannot attest presence or absence; values are never read.
+    fn named_binding_presence(&self, _name: &str, _current_sheet: &str) -> Option<bool> {
+        None
+    }
+
+    /// A formula name's expression and source scope for context-sensitive reads.
+    #[doc(hidden)]
+    fn contextual_formula_name(
+        &self,
+        _name: &str,
+        _current_sheet: &str,
+    ) -> Option<(&ASTNode, Option<&str>, bool)> {
+        None
+    }
+
     /// Number of active sheets in the workbook, if known.
     fn workbook_sheet_count(&self) -> Option<usize> {
         None
@@ -1731,6 +2753,17 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         self.sheet_index_by_name(current_sheet)
     }
 
+    /// The path the host gave the workbook for `CELL("filename")`; `None` when
+    /// its identity is unknown. See `Engine::set_workbook_path`.
+    fn workbook_path(&self) -> Option<&str> {
+        None
+    }
+
+    /// Name of the sheet with this id, if known.
+    fn sheet_name_by_id(&self, _sheet: crate::SheetId) -> Option<&str> {
+        None
+    }
+
     /// Inspect reference metadata without materializing referenced values.
     fn inspect_reference(
         &self,
@@ -1740,9 +2773,36 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         Ok(None)
     }
 
+    /// Whether a concrete cell stores a formula, without requiring its text.
+    /// Existing contexts can keep supplying formula text via the fallback.
+    fn has_formula_at_cell(&self, cell: CellRef) -> Result<bool, ExcelError> {
+        self.formula_text_at_cell(cell).map(|text| text.is_some())
+    }
+
     /// Retrieve formula text for a concrete cell, if that cell stores a formula.
     fn formula_text_at_cell(&self, _cell: CellRef) -> Result<Option<String>, ExcelError> {
         Ok(None)
+    }
+
+    /// Resolve a spill-range reference (`A1#`, `ANCHORARRAY(A1)`) to the
+    /// anchor's current committed spill rectangle.
+    ///
+    /// `anchor` is the operand as written, relocated for the current cell:
+    /// a single-cell [`ReferenceType::Cell`] or a [`ReferenceType::NamedRange`]
+    /// that must name one cell. The result is a real sheet reference, so
+    /// callers read it through the ordinary reference path.
+    ///
+    /// Policy: `#REF!` for any other operand and for an anchor without a
+    /// current spill (a value, an empty cell, a scalar result, or a blocked or
+    /// oversized spill). The default, for contexts without a spill registry,
+    /// is `#REF!`.
+    fn resolve_spill_reference(
+        &self,
+        _anchor: &ReferenceType,
+        _current_sheet: &str,
+    ) -> Result<ReferenceType, ExcelError> {
+        Err(ExcelError::new(ExcelErrorKind::Ref)
+            .with_message("Spill references are not available in this context"))
     }
 
     /// Clock provider for volatile date/time builtins.
@@ -1874,6 +2934,20 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
     ) -> Option<std::sync::Arc<arrow_array::BooleanArray>> {
         None
     }
+
+    /// Optional: the cells of a sheet-backed `view` whose formulas call
+    /// SUBTOTAL (and AGGREGATE when `include_aggregate`), as sorted,
+    /// disjoint `(column, first_row, last_row)` offset intervals within the
+    /// view (rows inclusive). SUBTOTAL and AGGREGATE skip
+    /// these cells (Excel ignores nested subtotals). `None` when the context
+    /// does not track formulas.
+    fn nested_subtotal_cells(
+        &self,
+        _view: &RangeView<'_>,
+        _include_aggregate: bool,
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        None
+    }
 }
 
 /// Minimal backend capability descriptor for planning and adapters.
@@ -1905,6 +2979,14 @@ pub enum VolatileLevel {
 
 /// Minimal context exposed to functions (no engine/graph APIs)
 pub trait FunctionContext<'ctx> {
+    /// Emit typed evidence on an executed unsupported path. Do not report a
+    /// propagated input error as a new operation. No effect unless enabled.
+    fn report_unavailable_operation(
+        &self,
+        _operation: crate::operation_diagnostics::UnavailableOperation,
+    ) {
+    }
+
     fn locale(&self) -> crate::locale::Locale;
     fn timezone(&self) -> &crate::timezone::TimeZoneSpec;
     fn clock(&self) -> &dyn crate::timezone::ClockProvider;
@@ -1916,6 +2998,20 @@ pub trait FunctionContext<'ctx> {
     /// the handle shares the same signal without allocating.
     fn cancellation_token(&self) -> Option<crate::engine::CancelToken>;
     fn chunk_hint(&self) -> Option<usize>;
+
+    /// Most cells a range or array value may have when it is materialised as
+    /// a dense array; larger arrays evaluate to `#NUM!`. See
+    /// [`EvaluationContext::materialized_array_cells`].
+    fn materialized_array_cells(&self) -> u64 {
+        crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_CELLS
+    }
+
+    /// Most UTF-8 bytes of text one array may hold while a function builds
+    /// it; an array with more evaluates to `#NUM!`. See
+    /// [`EvaluationContext::materialized_array_text_bytes`].
+    fn materialized_array_text_bytes(&self) -> u64 {
+        crate::engine::resource_ledger::DEFAULT_MATERIALIZED_ARRAY_TEXT_BYTES
+    }
 
     /// Current formula sheet name.
     fn current_sheet(&self) -> &str;
@@ -1932,11 +3028,27 @@ pub trait FunctionContext<'ctx> {
         self.sheet_index_by_name(self.current_sheet())
     }
 
+    /// See [`EvaluationContext::workbook_path`].
+    fn workbook_path(&self) -> Option<&str> {
+        None
+    }
+
+    /// See [`EvaluationContext::sheet_name_by_id`].
+    fn sheet_name_by_id(&self, _sheet: crate::SheetId) -> Option<&str> {
+        None
+    }
+
     fn inspect_reference(
         &self,
         _reference: &ReferenceType,
     ) -> Result<Option<ReferenceInfo>, ExcelError> {
         Ok(None)
+    }
+
+    /// Whether a concrete cell stores a formula. The default preserves
+    /// contexts that provide only formula text.
+    fn has_formula_at_cell(&self, cell: CellRef) -> Result<bool, ExcelError> {
+        self.formula_text_at_cell(cell).map(|text| text.is_some())
     }
 
     fn formula_text_at_cell(&self, _cell: CellRef) -> Result<Option<String>, ExcelError> {
@@ -2007,6 +3119,17 @@ pub trait FunctionContext<'ctx> {
     ) -> Option<std::sync::Arc<arrow_array::BooleanArray>> {
         None
     }
+
+    /// Optional: cells of `view` holding nested SUBTOTAL (and AGGREGATE when
+    /// `include_aggregate`) formulas; see
+    /// [`EvaluationContext::nested_subtotal_cells`].
+    fn get_nested_subtotal_cells(
+        &self,
+        _view: &RangeView<'_>,
+        _include_aggregate: bool,
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        None
+    }
 }
 
 /// Default adapter that wraps an EvaluationContext and provides the narrow FunctionContext.
@@ -2039,6 +3162,15 @@ impl<'a> DefaultFunctionContext<'a> {
 }
 
 impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
+    fn report_unavailable_operation(
+        &self,
+        operation: crate::operation_diagnostics::UnavailableOperation,
+    ) {
+        if let Some(collector) = self.base.operation_diagnostic_collector() {
+            collector.record(self.current, operation);
+        }
+    }
+
     fn locale(&self) -> crate::locale::Locale {
         self.base.locale()
     }
@@ -2059,11 +3191,23 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
         self.base.current_sheet_index(self.current_sheet)
     }
 
+    fn workbook_path(&self) -> Option<&str> {
+        self.base.workbook_path()
+    }
+
+    fn sheet_name_by_id(&self, sheet: crate::SheetId) -> Option<&str> {
+        self.base.sheet_name_by_id(sheet)
+    }
+
     fn inspect_reference(
         &self,
         reference: &ReferenceType,
     ) -> Result<Option<ReferenceInfo>, ExcelError> {
         self.base.inspect_reference(reference, self.current_sheet)
+    }
+
+    fn has_formula_at_cell(&self, cell: CellRef) -> Result<bool, ExcelError> {
+        self.base.has_formula_at_cell(cell)
     }
 
     fn formula_text_at_cell(&self, cell: CellRef) -> Result<Option<String>, ExcelError> {
@@ -2086,6 +3230,12 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
     fn chunk_hint(&self) -> Option<usize> {
         self.base.chunk_hint()
     }
+    fn materialized_array_cells(&self) -> u64 {
+        self.base.materialized_array_cells()
+    }
+    fn materialized_array_text_bytes(&self) -> u64 {
+        self.base.materialized_array_text_bytes()
+    }
 
     fn volatile_level(&self) -> VolatileLevel {
         self.base.volatile_level()
@@ -2105,7 +3255,9 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
         reference: &ReferenceType,
         current_sheet: &str,
     ) -> Result<RangeView<'a>, ExcelError> {
-        self.base.resolve_range_view(reference, current_sheet)
+        self.base
+            .resolve_range_view_at(reference, current_sheet, self.current)
+            .map(|view| view.with_cell_budget(self.base.materialized_array_cells()))
     }
 
     // Flats removed
@@ -2137,5 +3289,45 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
         mode: VisibilityMaskMode,
     ) -> Option<std::sync::Arc<arrow_array::BooleanArray>> {
         self.base.build_row_visibility_mask(view, mode)
+    }
+
+    fn get_nested_subtotal_cells(
+        &self,
+        view: &RangeView<'_>,
+        include_aggregate: bool,
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        self.base.nested_subtotal_cells(view, include_aggregate)
+    }
+}
+
+#[cfg(test)]
+mod argument_handle_size_tests {
+    use super::*;
+    #[expect(dead_code, reason = "layout-only regression fixture")]
+    struct LegacyArgumentHandle<'a, 'b> {
+        expr: ArgumentExpr<'a>,
+        interp: &'a Interpreter<'b>,
+        cached_ast: std::cell::OnceCell<ASTNode>,
+        cached_ref: std::cell::OnceCell<ReferenceType>,
+        cached_reference_or_value:
+            std::cell::OnceCell<Result<crate::function::FunctionResolution<'b>, ExcelError>>,
+        cached_resolved: std::cell::OnceCell<Result<ResolvedArgument<'b>, ExcelError>>,
+        /// Memoized result of [`Self::value`]. `Function::dispatch` evaluates
+        /// every argument once during schema validation and the function's `eval`
+        /// evaluates it again — without this cache that re-entry compounds to
+        /// 2^depth evaluations of the innermost node for nested non-short-circuit
+        /// calls (measured: depth 12 ⇒ 4096 evaluations). The handle is created
+        /// per call site and per evaluation, so the memo can never go stale
+        /// across recalcs. `value_with_env` is intentionally NOT memoized (the
+        /// local env changes the result).
+        cached_value: std::cell::OnceCell<Result<crate::traits::CalcValue<'b>, ExcelError>>,
+    }
+
+    #[test]
+    fn argument_handle_fits_inline_call_storage() {
+        let before = std::mem::size_of::<LegacyArgumentHandle<'_, '_>>();
+        let after = std::mem::size_of::<ArgumentHandle<'_, '_>>();
+        assert_eq!(after, 80, "ArgumentHandle layout changed");
+        assert!(after < before / 4, "cold caches must stay out of line");
     }
 }

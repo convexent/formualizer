@@ -4,7 +4,10 @@
 //! VALUETOTEXT: Converts a value to text representation
 //! ARRAYTOTEXT: Converts an array to text representation
 
-use super::{super::utils::collapse_if_scalar, scalar_text_value};
+use super::{
+    super::utils::{WorkPoll, collapse_if_scalar},
+    scalar_text_value,
+};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -28,14 +31,7 @@ fn coerce_text(v: &LiteralValue) -> String {
         LiteralValue::Empty => String::new(),
         LiteralValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         LiteralValue::Int(i) => i.to_string(),
-        LiteralValue::Number(f) => {
-            let s = f.to_string();
-            if s.ends_with(".0") {
-                s[..s.len() - 2].to_string()
-            } else {
-                s
-            }
-        }
+        LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
         other => other.to_string(),
     }
 }
@@ -159,70 +155,162 @@ fn arg_textsplit() -> Vec<ArgSchema> {
     ]
 }
 
-/// Split text using any of the delimiters, with optional case-insensitive matching
-fn split_by_delimiters(text: &str, delimiters: &[String], case_insensitive: bool) -> Vec<String> {
-    if delimiters.is_empty() {
-        return vec![text.to_string()];
+/// Lowercases `text` one character at a time, so every character of the
+/// result is known to come from one character of `text`.
+fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// A text to search, and for a case-insensitive search the offsets of its
+/// characters: lowercasing can change a character's length (`ẞ` is three
+/// bytes, `ß` two; `İ` becomes two characters), so an offset in the
+/// lowercased text is not one in the original.
+struct Haystack<'t> {
+    text: &'t str,
+    /// The lowercased text and, for each character of `text` and its end,
+    /// `(offset in the lowercased text, offset in text)`.
+    folded: Option<(String, Vec<(usize, usize)>)>,
+}
+
+impl<'t> Haystack<'t> {
+    fn new(text: &'t str, case_insensitive: bool) -> Self {
+        let folded = case_insensitive.then(|| {
+            let mut out = String::with_capacity(text.len());
+            let mut offsets = Vec::with_capacity(text.len() + 1);
+            for (at, ch) in text.char_indices() {
+                offsets.push((out.len(), at));
+                out.extend(ch.to_lowercase());
+            }
+            offsets.push((out.len(), text.len()));
+            (out, offsets)
+        });
+        Self { text, folded }
     }
 
-    let working_text = if case_insensitive {
-        text.to_lowercase()
-    } else {
-        text.to_string()
-    };
+    fn searched(&self) -> &str {
+        self.folded.as_ref().map_or(self.text, |(text, _)| text)
+    }
 
-    let delims_working: Vec<String> = if case_insensitive {
-        delimiters.iter().map(|d| d.to_lowercase()).collect()
-    } else {
-        delimiters.to_vec()
-    };
+    /// The offset in the original text of an offset in the searched text, or
+    /// `None` when it falls inside the lowercase form of one character.
+    fn original_offset(&self, searched: usize) -> Option<usize> {
+        match &self.folded {
+            None => Some(searched),
+            Some((_, offsets)) => offsets
+                .binary_search_by_key(&searched, |&(folded, _)| folded)
+                .ok()
+                .map(|index| offsets[index].1),
+        }
+    }
+}
+
+/// A delimiter match: `(start, end)` in the searched text and `(start, end)`
+/// in the original.
+type Match = ((usize, usize), (usize, usize));
+
+/// Split text using any of the delimiters, with optional case-insensitive
+/// matching. `delimiters` are already lowercased ([`fold_case`]) when it is.
+/// The earliest match wins, and of several at one position the first listed.
+fn split_by_delimiters(
+    text: &str,
+    delimiters: &[String],
+    case_insensitive: bool,
+    poll: &mut WorkPoll,
+) -> Result<Vec<String>, ExcelError> {
+    if delimiters.is_empty() {
+        return Ok(vec![text.to_string()]);
+    }
+
+    let haystack = Haystack::new(text, case_insensitive);
 
     let mut result = Vec::new();
-    let mut current_start = 0;
+    // Offsets in the searched text and in the original.
+    let mut current = (0usize, 0usize);
+    let mut ended_on_delimiter = false;
 
-    while current_start < text.len() {
-        let mut earliest_match: Option<(usize, usize)> = None; // (position, delimiter_len)
+    // Each delimiter's next whole-character match at or after the cursor, or
+    // `Some(None)` when there is none in the rest of the text. A delimiter is
+    // searched for again only once the cursor has passed its cached match, so
+    // each one scans the text about once whatever the order of the list.
+    let mut next: Vec<Option<Option<Match>>> = vec![None; delimiters.len()];
 
-        for delim in &delims_working {
+    while current.1 < text.len() {
+        // (start, end) in the searched text; (start, end) in the original.
+        let mut earliest: Option<Match> = None;
+
+        for (index, delim) in delimiters.iter().enumerate() {
+            poll.tick()?;
             if delim.is_empty() {
                 continue;
             }
-            if let Some(pos) = working_text[current_start..].find(delim.as_str()) {
-                let abs_pos = current_start + pos;
-                match earliest_match {
-                    None => earliest_match = Some((abs_pos, delim.len())),
-                    Some((ep, _)) if abs_pos < ep => earliest_match = Some((abs_pos, delim.len())),
-                    _ => {}
+            let found = match next[index] {
+                Some(Some(found)) if found.0.0 >= current.0 => Some(found),
+                Some(None) => None,
+                _ => {
+                    let found = find_from(&haystack, current.0, delim, poll)?;
+                    next[index] = Some(found);
+                    found
                 }
+            };
+            // Of several matches at one position the first listed wins.
+            if let Some(found) = found
+                && earliest.is_none_or(|best| found.0.0 < best.0.0)
+            {
+                earliest = Some(found);
             }
         }
 
-        match earliest_match {
-            Some((pos, len)) => {
-                result.push(text[current_start..pos].to_string());
-                current_start = pos + len;
+        match earliest {
+            Some(((_, end), (original_start, original_end))) => {
+                result.push(text[current.1..original_start].to_string());
+                current = (end, original_end);
+                ended_on_delimiter = true;
             }
             None => {
-                result.push(text[current_start..].to_string());
+                result.push(text[current.1..].to_string());
+                ended_on_delimiter = false;
                 break;
             }
         }
     }
 
     // If we ended exactly at a delimiter, add empty string at end
-    if current_start == text.len() && !text.is_empty() {
-        let ends_with_delim = delims_working.iter().any(|d| {
-            if d.is_empty() {
-                return false;
-            }
-            working_text.ends_with(d.as_str())
-        });
-        if ends_with_delim {
-            result.push(String::new());
-        }
+    if ended_on_delimiter && current.1 == text.len() {
+        result.push(String::new());
     }
 
-    result
+    Ok(result)
+}
+
+/// The first match of `delim` (not empty) at or after `from` in the searched
+/// text that starts and ends on a character of the original.
+fn find_from(
+    haystack: &Haystack<'_>,
+    mut from: usize,
+    delim: &str,
+    poll: &mut WorkPoll,
+) -> Result<Option<Match>, ExcelError> {
+    let searched = haystack.searched();
+    while from < searched.len() {
+        let found = searched[from..].find(delim);
+        let scanned = found.map_or(searched.len() - from, |at| at + delim.len());
+        poll.advance((scanned / 16) as u64 + 1)?;
+        let Some(at) = found else {
+            return Ok(None);
+        };
+        let start = from + at;
+        let end = start + delim.len();
+        if let (Some(original_start), Some(original_end)) = (
+            haystack.original_offset(start),
+            haystack.original_offset(end),
+        ) {
+            return Ok(Some(((start, end), (original_start, original_end))));
+        }
+        // The match splits the lowercase form of one character; resume at
+        // the next character of the searched text.
+        from = start + searched[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    Ok(None)
 }
 
 #[derive(Debug)]
@@ -282,8 +370,8 @@ impl Function for TextSplitFn {
     }
 
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_textsplit);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_textsplit);
         &SCHEMA
     }
 
@@ -347,11 +435,21 @@ impl Function for TextSplitFn {
             LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na))
         };
 
+        let mut poll = WorkPoll::new(ctx.cancellation_token());
+        let fold = |delimiters: Vec<String>| -> Vec<String> {
+            if case_insensitive {
+                delimiters.iter().map(|d| fold_case(d)).collect()
+            } else {
+                delimiters
+            }
+        };
+        let (col_delimiters, row_delimiters) = (fold(col_delimiters), fold(row_delimiters));
+
         // First, split by row delimiters (if any)
         let row_parts = if row_delimiters.is_empty() {
             vec![text.clone()]
         } else {
-            split_by_delimiters(&text, &row_delimiters, case_insensitive)
+            split_by_delimiters(&text, &row_delimiters, case_insensitive, &mut poll)?
         };
 
         // Then split each row by column delimiters
@@ -359,11 +457,13 @@ impl Function for TextSplitFn {
         let mut max_cols = 0;
 
         for row_text in row_parts {
+            poll.tick()?;
             if ignore_empty && row_text.is_empty() {
                 continue;
             }
 
-            let col_parts = split_by_delimiters(&row_text, &col_delimiters, case_insensitive);
+            let col_parts =
+                split_by_delimiters(&row_text, &col_delimiters, case_insensitive, &mut poll)?;
 
             let row: Vec<LiteralValue> = if ignore_empty {
                 col_parts
@@ -386,8 +486,29 @@ impl Function for TextSplitFn {
             return Ok(CalcValue::Scalar(LiteralValue::Text(String::new())));
         }
 
+        // The pieces are bounded by the text, the padded grid is not: a row
+        // of `n` pieces and `n` rows of one make `n x n` cells.
+        if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+            rows.len(),
+            max_cols,
+            ctx.materialized_array_cells(),
+        ) {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+        }
+        if let LiteralValue::Text(pad) = &pad_with {
+            let padded: u64 = rows.iter().map(|row| (max_cols - row.len()) as u64).sum();
+            if let Err(error) = crate::engine::resource_ledger::ArrayTextMeter::new(
+                ctx.materialized_array_text_bytes(),
+            )
+            .charge_bytes(pad.len() as u64, padded)
+            {
+                return Ok(CalcValue::Scalar(LiteralValue::Error(error)));
+            }
+        }
+
         // Pad rows to same width
         for row in &mut rows {
+            poll.advance((max_cols - row.len()) as u64 + 1)?;
             while row.len() < max_cols {
                 row.push(pad_with.clone());
             }
@@ -438,14 +559,7 @@ fn value_to_text_repr(v: &LiteralValue, strict: bool) -> String {
                 s.clone()
             }
         }
-        LiteralValue::Number(n) => {
-            let s = n.to_string();
-            if s.ends_with(".0") {
-                s[..s.len() - 2].to_string()
-            } else {
-                s
-            }
-        }
+        LiteralValue::Number(n) => crate::coercion::number_to_text(*n),
         LiteralValue::Int(i) => i.to_string(),
         LiteralValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         LiteralValue::Empty => String::new(),
@@ -488,6 +602,7 @@ pub struct ValueToTextFn;
 /// - Strict mode (`1`) adds explicit quoting for text and serializes arrays with braces.
 /// - In concise mode, error values are propagated as errors.
 /// - In strict mode, error values are rendered as their error text.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -534,8 +649,8 @@ impl Function for ValueToTextFn {
     }
 
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_valuetotext);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_valuetotext);
         &SCHEMA
     }
 
@@ -572,7 +687,9 @@ impl Function for ValueToTextFn {
             }
         }
 
-        let result = value_to_text_repr(&value, strict);
+        // Strict mode quotes text, so the result can be longer than the
+        // value: Excel limits it to 32,767 characters.
+        let result = crate::text_limit::checked_text(value_to_text_repr(&value, strict))?;
         Ok(CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -619,6 +736,7 @@ pub struct ArrayToTextFn;
 /// - Concise mode flattens all values into a comma-space list.
 /// - Cells are converted using the same scalar text rules used by `VALUETOTEXT`.
 /// - Errors in scalar-only input propagate immediately.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -665,8 +783,8 @@ impl Function for ArrayToTextFn {
     }
 
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_arraytotext);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_arraytotext);
         &SCHEMA
     }
 
@@ -691,6 +809,9 @@ impl Function for ArrayToTextFn {
 
         // Try to get array from argument
         let rows: Vec<Vec<LiteralValue>> = if let Ok(rv) = args[0].range_view() {
+            if let Some(e) = rv.materialization_error() {
+                return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
+            }
             let (num_rows, num_cols) = rv.dims();
             let mut result = Vec::with_capacity(num_rows);
             for r in 0..num_rows {
@@ -710,29 +831,37 @@ impl Function for ArrayToTextFn {
             }
         };
 
-        let result = if strict {
+        // Excel limits the result to 32,767 characters. The text is assembled
+        // under that limit, so a large array is refused at the element that
+        // passes it instead of being rendered in full first.
+        let mut result = crate::text_limit::LimitedText::new();
+        if strict {
             // Strict format: {value;value;...} with rows separated by semicolons
             // and columns by commas, with strings quoted
-            let row_strs: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| value_to_text_repr(cell, true))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .collect();
-            format!("{{{}}}", row_strs.join(";"))
+            result.push_str("{")?;
+            for (r, row) in rows.iter().enumerate() {
+                if r > 0 {
+                    result.push_str(";")?;
+                }
+                for (c, cell) in row.iter().enumerate() {
+                    if c > 0 {
+                        result.push_str(",")?;
+                    }
+                    result.push_str(&value_to_text_repr(cell, true))?;
+                }
+            }
+            result.push_str("}")?;
         } else {
             // Concise format: comma-separated values (all cells flattened)
-            let all_values: Vec<String> = rows
-                .iter()
-                .flat_map(|row| row.iter().map(|cell| value_to_text_repr(cell, false)))
-                .collect();
-            all_values.join(", ")
-        };
+            for (i, cell) in rows.iter().flatten().enumerate() {
+                if i > 0 {
+                    result.push_str(", ")?;
+                }
+                result.push_str(&value_to_text_repr(cell, false))?;
+            }
+        }
 
-        Ok(CalcValue::Scalar(LiteralValue::Text(result)))
+        Ok(CalcValue::Scalar(LiteralValue::Text(result.into_string())))
     }
 }
 
@@ -767,6 +896,96 @@ mod tests {
 
     fn interp(wb: &TestWorkbook) -> crate::interpreter::Interpreter<'_> {
         wb.interpreter()
+    }
+
+    /// [`split_by_delimiters`] by brute force: at the first character of the
+    /// original from the cursor on where a delimiter matches whole characters
+    /// (case-folded in mode 1), the first delimiter listed that matches there.
+    fn split_by_brute_force(text: &str, delimiters: &[String], fold: bool) -> Vec<String> {
+        let folded = |s: &str| if fold { fold_case(s) } else { s.to_string() };
+        let bounds: Vec<usize> = text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([text.len()])
+            .collect();
+        let mut result = Vec::new();
+        let mut cursor = 0;
+        let mut ended_on_delimiter = false;
+        while cursor < text.len() {
+            let found = bounds.iter().filter(|&&s| s >= cursor).find_map(|&s| {
+                delimiters.iter().filter(|d| !d.is_empty()).find_map(|d| {
+                    bounds
+                        .iter()
+                        .find(|&&e| e > s && folded(&text[s..e]) == *d)
+                        .map(|&e| (s, e))
+                })
+            });
+            match found {
+                Some((start, end)) => {
+                    result.push(text[cursor..start].to_string());
+                    cursor = end;
+                    ended_on_delimiter = true;
+                }
+                None => {
+                    result.push(text[cursor..].to_string());
+                    ended_on_delimiter = false;
+                    break;
+                }
+            }
+        }
+        if ended_on_delimiter && cursor == text.len() {
+            result.push(String::new());
+        }
+        result
+    }
+
+    #[test]
+    fn split_by_delimiters_matches_brute_force() {
+        // Regression guard for the next-match cache (draft 40): passes before
+        // and after it. Every text of up to four characters, both modes.
+        let alphabet = [
+            "a", "A", "i", "\u{130}", "\u{212a}", "k", ",", "\u{df}", "\u{1e9e}", "\u{307}",
+        ];
+        let lists: &[&[&str]] = &[
+            &["a"],
+            &[","],
+            &["a", "aa"],
+            &["aa", "a"],
+            &["x", "a"],
+            &["xx", "aa", "x", "a"],
+            &["ka", ","],
+            &["ai", "ia", "i"],
+            &["i"],
+            &["i\u{307}"],
+            &["\u{307}", "i"],
+            &["\u{df}"],
+            &["k", "", ","],
+        ];
+        let mut texts = vec![String::new()];
+        let mut last = vec![String::new()];
+        for _ in 0..4 {
+            last = last
+                .iter()
+                .flat_map(|t| alphabet.iter().map(move |c| format!("{t}{c}")))
+                .collect();
+            texts.extend(last.iter().cloned());
+        }
+        for fold in [false, true] {
+            for list in lists {
+                let delimiters: Vec<String> = list
+                    .iter()
+                    .map(|d| if fold { fold_case(d) } else { d.to_string() })
+                    .collect();
+                for text in &texts {
+                    let mut poll = WorkPoll::new(None);
+                    assert_eq!(
+                        split_by_delimiters(text, &delimiters, fold, &mut poll).unwrap(),
+                        split_by_brute_force(text, &delimiters, fold),
+                        "{text:?} split on {list:?}, case-insensitive: {fold}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

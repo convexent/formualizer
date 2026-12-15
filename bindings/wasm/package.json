@@ -1,6 +1,6 @@
 {
   "name": "formualizer",
-  "version": "0.9.6",
+  "version": "0.17.2",
   "description": "Embeddable spreadsheet engine — parse, evaluate & mutate Excel workbooks in the browser. 320+ functions, Arrow-powered.",
   "homepage": "https://github.com/psu3d0/formualizer",
   "type": "module",
@@ -13,7 +13,19 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./pkg/*": "./pkg/*"
+    "./pkg/*": "./pkg/*",
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js"
+    },
+    "./worker-entry": {
+      "types": "./dist/worker-entry.d.ts",
+      "import": "./dist/worker-entry.js"
+    },
+    "./arrow": {
+      "types": "./dist/arrow.d.ts",
+      "import": "./dist/arrow.js"
+    }
   },
   "files": [
     "dist",
@@ -27,9 +39,20 @@
     "build:wasm": "wasm-pack build --target bundler --out-dir pkg --release && rm -f pkg/.gitignore",
     "build:ts": "tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "wasm-pack test --node && npm run test:inspect-conformance",
+    "test": "wasm-pack test --node && npm run build:ts && npm run test:ordinary-load-conformance && npm run test:inspect-conformance && npm run test:sheetport-conformance && npm run test:recalc-conformance && npm run test:preserving-conformance && npm run test:bulk-ingest-conformance && npm run test:arrow-conformance",
+    "test:arrow-conformance": "tsc --noEmit --strict --skipLibCheck --target ES2022 --module ES2022 --moduleResolution bundler tests/arrow-types.ts && node scripts/arrow-conformance.mjs",
+    "test:arrow-ipc": "node scripts/arrow-ipc-smoke.mjs",
+    "test:bulk-ingest-conformance": "node scripts/bulk-ingest-conformance.mjs",
+    "test:ordinary-load-conformance": "node scripts/ordinary-load-conformance.mjs",
+    "test:recalc-conformance": "node scripts/recalc-conformance.mjs && node scripts/recalc-types-conformance.mjs && node scripts/recalc-lifetime-conformance.mjs && node scripts/error-conversion-conformance.mjs",
+    "test:preserving-conformance": "node scripts/preserving-conformance.mjs",
+    "example:recalc": "node examples/recalc-viewport.mjs && node examples/recalc-async.mjs && node examples/recalc-pause.mjs",
+    "example:recalc-browser:prepare": "node scripts/prepare-recalc-browser.mjs",
+    "test:sheetport-conformance": "node scripts/sheetport-conformance.mjs",
     "test:inspect-conformance": "node scripts/inspect-ts-conformance.mjs",
-    "clean": "rm -rf dist pkg pkg-node"
+    "clean": "rm -rf dist pkg pkg-node",
+    "test:worker-conformance": "node scripts/worker-conformance.mjs && node scripts/worker-types-conformance.mjs",
+    "example:worker": "node examples/worker-reactive-grid.mjs && node examples/worker-rpc-service.mjs"
   },
   "keywords": [
     "excel",
@@ -48,6 +71,8 @@
   "devDependencies": {
     "@rollup/plugin-typescript": "^11.1.6",
     "@types/node": "^20.19.37",
+    "@uwdata/flechette": "2.8.1",
+    "apache-arrow": "21.2.0",
     "rollup": "^4.60.1",
     "typescript": "^5.9.3"
   },

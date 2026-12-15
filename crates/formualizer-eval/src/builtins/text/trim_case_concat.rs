@@ -23,7 +23,7 @@ static TEXTJOIN_ARGS: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
     }]
 });
 
-const MAX_CONCAT_RESULT_CHARS: usize = 32_767;
+use crate::text_limit::MAX_CELL_TEXT_CHARS as MAX_CONCAT_RESULT_CHARS;
 
 fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {
@@ -51,14 +51,7 @@ fn literal_to_text(v: &LiteralValue) -> Result<String, ExcelError> {
             }
         }
         LiteralValue::Int(i) => i.to_string(),
-        LiteralValue::Number(f) => {
-            let s = f.to_string();
-            if s.ends_with(".0") {
-                s[..s.len() - 2].into()
-            } else {
-                s
-            }
-        }
+        LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
         LiteralValue::Error(e) => return Err(e.clone()),
         other => other.to_string(),
     })
@@ -86,7 +79,7 @@ fn append_with_limit(
     text: &str,
 ) -> Result<(), ExcelError> {
     let next_chars = current_chars
-        .checked_add(text.chars().count())
+        .checked_add(crate::text_limit::utf16_len(text))
         .ok_or_else(ExcelError::new_value)?;
     if next_chars > MAX_CONCAT_RESULT_CHARS {
         return Err(ExcelError::new_value());
@@ -163,10 +156,10 @@ pub struct TrimFn;
 /// Variadic: false
 /// Signature: TRIM(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for TrimFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "TRIM"
     }
@@ -201,12 +194,23 @@ impl Function for TrimFn {
     }
 }
 
+// Excel uses one-to-one case mappings, leaving characters whose mappings
+// expand to multiple code points unchanged.
+fn single_case_mapping(original: char, mut mapping: impl Iterator<Item = char>) -> char {
+    let mapped = mapping.next().unwrap_or(original);
+    if mapping.next().is_some() {
+        original
+    } else {
+        mapped
+    }
+}
+
 #[derive(Debug)]
 pub struct UpperFn;
 /// Converts text to uppercase.
 ///
 /// # Remarks
-/// - Uses ASCII uppercasing semantics in this implementation.
+/// - Uses single-character Unicode uppercase mappings.
 /// - Numbers and booleans are first converted to text.
 /// - Errors are propagated unchanged.
 ///
@@ -231,7 +235,7 @@ pub struct UpperFn;
 ///   - EXACT
 /// faq:
 ///   - q: "Is uppercasing fully Unicode-aware?"
-///     a: "This implementation uses ASCII uppercasing semantics, so non-ASCII case rules are limited."
+///     a: "Accented letters are uppercased, and letters such as ß with multi-character uppercase mappings are preserved."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: UPPER
@@ -241,10 +245,10 @@ pub struct UpperFn;
 /// Variadic: false
 /// Signature: UPPER(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for UpperFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "UPPER"
     }
@@ -260,7 +264,10 @@ impl Function for UpperFn {
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            to_text(&args[0])?.to_ascii_uppercase(),
+            to_text(&args[0])?
+                .chars()
+                .map(|ch| single_case_mapping(ch, ch.to_uppercase()))
+                .collect(),
         )))
     }
 }
@@ -269,7 +276,7 @@ pub struct LowerFn;
 /// Converts text to lowercase.
 ///
 /// # Remarks
-/// - Uses ASCII lowercasing semantics in this implementation.
+/// - Uses single-character Unicode lowercase mappings.
 /// - Numbers and booleans are first converted to text.
 /// - Errors are propagated unchanged.
 ///
@@ -304,10 +311,10 @@ pub struct LowerFn;
 /// Variadic: false
 /// Signature: LOWER(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for LowerFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "LOWER"
     }
@@ -323,16 +330,19 @@ impl Function for LowerFn {
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            to_text(&args[0])?.to_ascii_lowercase(),
+            to_text(&args[0])?
+                .chars()
+                .map(|ch| single_case_mapping(ch, ch.to_lowercase()))
+                .collect(),
         )))
     }
 }
 #[derive(Debug)]
 pub struct ProperFn;
-/// Capitalizes the first letter of each alphanumeric word.
+/// Capitalizes the first letter of each word.
 ///
 /// # Remarks
-/// - Word boundaries are reset by non-alphanumeric characters.
+/// - Word boundaries are reset by non-letter characters.
 /// - Internal letters in each word are lowercased.
 /// - Non-text inputs are coerced to text.
 /// - Errors are propagated unchanged.
@@ -358,7 +368,7 @@ pub struct ProperFn;
 ///   - TRIM
 /// faq:
 ///   - q: "How are word boundaries determined?"
-///     a: "Any non-alphanumeric character starts a new word boundary for capitalization."
+///     a: "Any non-letter character starts a new word boundary for capitalization."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: PROPER
@@ -368,10 +378,10 @@ pub struct ProperFn;
 /// Variadic: false
 /// Signature: PROPER(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for ProperFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "PROPER"
     }
@@ -390,21 +400,12 @@ impl Function for ProperFn {
         let mut out = String::new();
         let mut new_word = true;
         for ch in s.chars() {
-            if ch.is_alphanumeric() {
-                if new_word {
-                    for c in ch.to_uppercase() {
-                        out.push(c);
-                    }
-                } else {
-                    for c in ch.to_lowercase() {
-                        out.push(c);
-                    }
-                }
-                new_word = false;
+            out.push(if new_word {
+                single_case_mapping(ch, ch.to_uppercase())
             } else {
-                out.push(ch);
-                new_word = true;
-            }
+                single_case_mapping(ch, ch.to_lowercase())
+            });
+            new_word = !ch.is_alphabetic();
         }
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)))
     }
@@ -495,6 +496,7 @@ pub struct ConcatenateFn;
 /// - Blank values contribute an empty string.
 /// - Numbers and booleans are coerced to text.
 /// - Errors are propagated as soon as encountered.
+/// - Results longer than 32,767 characters return `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -548,9 +550,12 @@ impl Function for ConcatenateFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        // Excel limits the result to 32,767 characters, as for CONCAT.
         let mut out = String::new();
+        let mut chars = 0usize;
         for arg in args {
-            out.push_str(&literal_to_text(&legacy_scalar_value(arg)?)?);
+            let piece = literal_to_text(&legacy_scalar_value(arg)?)?;
+            append_with_limit(&mut out, &mut chars, &piece)?;
         }
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(out)))
     }
@@ -632,17 +637,22 @@ impl Function for TextJoinFn {
         // Get delimiter
         let delimiter = to_text(&args[0])?;
 
-        // Get ignore_empty flag
-        let ignore_empty = match scalar_like_value(&args[1])? {
-            LiteralValue::Boolean(b) => b,
-            LiteralValue::Int(i) => i != 0,
-            LiteralValue::Number(f) => f != 0.0,
-            LiteralValue::Text(t) => t.to_uppercase() == "TRUE",
-            LiteralValue::Empty => false,
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+        // Get ignore_empty flag (Excel defaults an omitted 2nd argument `,,` to TRUE,
+        // whereas an explicit reference to a blank cell evaluates to Empty -> FALSE).
+        let ignore_empty = if args[1].is_omitted() {
+            true
+        } else {
+            match scalar_like_value(&args[1])? {
+                LiteralValue::Boolean(b) => b,
+                LiteralValue::Int(i) => i != 0,
+                LiteralValue::Number(f) => f != 0.0,
+                LiteralValue::Text(t) => t.to_uppercase() == "TRUE",
+                LiteralValue::Empty => false,
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                _ => false,
             }
-            _ => false,
         };
 
         let mut out = String::new();
@@ -675,7 +685,7 @@ impl Function for TextJoinFn {
                                 }
                             }
                             LiteralValue::Int(i) => i.to_string(),
-                            LiteralValue::Number(f) => f.to_string(),
+                            LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
                             _ => value.to_string(),
                         };
                         if !ignore_empty || !s.is_empty() {
@@ -1129,5 +1139,48 @@ mod tests {
         assert_eq!(TextJoinFn.arg_schema()[1].shape, ShapeKind::Scalar);
         assert_eq!(TextJoinFn.arg_schema()[2].shape, ShapeKind::Range);
         assert_eq!(TextJoinFn.arg_schema()[2].repeating, Some(1));
+    }
+
+    #[test]
+    fn textjoin_omitted_ignore_empty_defaults_to_true() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        // B1 is intentionally left blank to contrast an explicit blank reference against omitted `,,`.
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                1,
+                parse(r#"=TEXTJOIN("|",,"a","","b")"#).unwrap(),
+            )
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 2, 1, parse(r#"=TEXTJOIN("|",,"","")"#).unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                3,
+                1,
+                parse(r#"=TEXTJOIN("|",B1,"a","","b")"#).unwrap(),
+            )
+            .unwrap();
+
+        engine.evaluate_all().unwrap();
+
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 1, 1),
+            Some(LiteralValue::Text("a|b".into()))
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 2, 1),
+            Some(LiteralValue::Text(String::new()))
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", 3, 1),
+            Some(LiteralValue::Text("a||b".into()))
+        );
     }
 }

@@ -256,11 +256,8 @@ impl Table for BackendTable {
         })?;
         let (start, end_excl) = self.body_bounds();
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(end_excl.saturating_sub(start));
-        for r in start..end_excl {
-            let v = self.full[r]
-                .get(idx)
-                .cloned()
-                .unwrap_or(LiteralValue::Empty);
+        for row in &self.full[start..end_excl] {
+            let v = row.get(idx).cloned().unwrap_or(LiteralValue::Empty);
             out.push(vec![v]);
         }
         Ok(Box::new(InMemoryRange::new(out)))
@@ -354,14 +351,17 @@ fn normalize_range(
     ec: Option<u32>,
 ) -> Result<(u32, u32, u32, u32), ExcelError> {
     // Default to single cell if not specified
-    let sr = sr.unwrap_or(1);
-    let sc = sc.unwrap_or(1);
-    let er = er.unwrap_or(sr);
-    let ec = ec.unwrap_or(sc);
+    let mut sr = sr.unwrap_or(1);
+    let mut sc = sc.unwrap_or(1);
+    let mut er = er.unwrap_or(sr);
+    let mut ec = ec.unwrap_or(sc);
 
-    // Validate range
-    if sr > er || sc > ec {
-        return Err(ExcelError::new(ExcelErrorKind::Ref).with_message("Invalid range: start > end"));
+    // Normalize reversed bounds (Excel #599)
+    if sr > er {
+        std::mem::swap(&mut sr, &mut er);
+    }
+    if sc > ec {
+        std::mem::swap(&mut sc, &mut ec);
     }
 
     Ok((sr, sc, er, ec))

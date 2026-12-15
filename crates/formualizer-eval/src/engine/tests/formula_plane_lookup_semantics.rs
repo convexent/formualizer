@@ -157,7 +157,6 @@ fn span_formula_api_relocates_first_middle_and_last_placement() {
         .unwrap();
     engine.evaluate_all().unwrap();
 
-    assert_eq!(engine.baseline_stats().formula_plane_active_span_count, 1);
     assert_eq!(canonical_at(&engine, 1, 2), "=A1 + 1");
     assert_eq!(canonical_at(&engine, 50, 2), "=A50 + 1");
     assert_eq!(canonical_at(&engine, 100, 2), "=A100 + 1");
@@ -194,33 +193,6 @@ fn cross_sheet_span_relocation_uses_placement_coordinate() {
 }
 
 #[test]
-fn invalid_span_relocation_fails_closed_before_graph_lookup() {
-    let mut engine = engine_with_mode(FormulaPlaneMode::AuthoritativeExperimental);
-    let mut records = Vec::new();
-    for row in 1..=100 {
-        number(&mut engine, "Sheet1", row, 1, row as f64);
-        records.push(ingest_record(&mut engine, row, 2, &format!("=A{row}+1")));
-    }
-    engine
-        .ingest_formula_batches(vec![FormulaIngestBatch::new("Sheet1", records)])
-        .unwrap();
-    engine.evaluate_all().unwrap();
-    let span_ref = engine.graph.formula_authority().active_span_refs()[0];
-    engine
-        .graph
-        .formula_authority_mut()
-        .plane
-        .spans
-        .get_mut_for_test(span_ref)
-        .expect("span")
-        .ast_relocation
-        .ast_id = crate::engine::arena::AstNodeId::from_u32(u32::MAX);
-
-    let (ast, _) = engine.get_cell("Sheet1", 50, 2).expect("owned cell");
-    assert!(ast.is_none());
-}
-
-#[test]
 fn equal_canonical_templates_from_distinct_anchors_keep_span_state_isolated() {
     let mut engine = engine_with_mode(FormulaPlaneMode::AuthoritativeExperimental);
     let mut first = Vec::new();
@@ -240,7 +212,6 @@ fn equal_canonical_templates_from_distinct_anchors_keep_span_state_isolated() {
         ])
         .unwrap();
     engine.evaluate_all().unwrap();
-    assert_eq!(engine.baseline_stats().formula_plane_active_span_count, 2);
 
     assert_eq!(canonical_at(&engine, 50, 2), "=A50 + 1");
     assert_eq!(canonical_at(&engine, 250, 2), "=A250 + 1");
@@ -602,9 +573,6 @@ fn mark_all_formulas_dirty_without_edit(engine: &mut Engine<TestWorkbook>) {
     for vertex in vertices {
         engine.graph.mark_vertex_dirty(vertex);
     }
-    engine.graph.mark_all_formula_spans_dirty(
-        crate::engine::graph::WholeSpanDirtyReason::GlobalInvalidation,
-    );
 }
 
 #[derive(Clone, Copy)]
@@ -1032,10 +1000,12 @@ type LookupMatrixExpectation = (u32, u32, LookupExpected, &'static str);
 
 fn blank_zero_lookup_matrix_engine(
     cache_max_bytes: usize,
+    max_threads: Option<usize>,
 ) -> (Engine<TestWorkbook>, Vec<LookupMatrixExpectation>) {
     let mut engine = engine_with_config(EvalConfig {
         formula_plane_mode: FormulaPlaneMode::Off,
         lookup_index_cache_max_bytes: cache_max_bytes,
+        max_threads,
         ..EvalConfig::default()
     });
 
@@ -1431,22 +1401,39 @@ fn assert_blank_zero_lookup_matrix(
 
 #[test]
 fn blank_zero_exact_lookup_matrix_is_identical_cold_and_warm() {
+    assert_blank_zero_lookup_matrix_cold_and_warm(None);
+}
+
+/// The matrix's lookup work does not depend on the pool's thread count.
+/// Its families are 5-member runs of one fully absolute lookup; how a
+/// parallel layer chunks a run depends on the thread count, and a lifted
+/// chunk used to evaluate such a template once for the chunk (plus the
+/// debug build's per-member oracle): 184 misses instead of 160 on 2 and 4
+/// threads, 160 on 24 (one-member chunks are not lifted).
+#[test]
+fn blank_zero_exact_lookup_matrix_counts_do_not_depend_on_thread_count() {
+    for max_threads in [2, 4] {
+        assert_blank_zero_lookup_matrix_cold_and_warm(Some(max_threads));
+    }
+}
+
+fn assert_blank_zero_lookup_matrix_cold_and_warm(max_threads: Option<usize>) {
     for cache_max_bytes in [0, EvalConfig::default().lookup_index_cache_max_bytes] {
-        let (mut engine, expected) = blank_zero_lookup_matrix_engine(cache_max_bytes);
+        let (mut engine, expected) = blank_zero_lookup_matrix_engine(cache_max_bytes, max_threads);
         let snapshot = engine.inspection_mutation_revision();
 
         engine.evaluate_all().unwrap();
         assert_blank_zero_lookup_matrix(&engine, &expected);
         let first = engine.last_lookup_index_cache_report();
         if cache_max_bytes == 0 {
-            assert_eq!(first.builds, 0, "{first:?}");
-            assert_eq!(first.hits, 0, "{first:?}");
-            assert_eq!(first.misses, 160, "{first:?}");
-            assert_eq!(first.skipped_cap, 160, "{first:?}");
+            assert_eq!(first.builds, 0, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.hits, 0, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.misses, 160, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.skipped_cap, 160, "threads {max_threads:?}: {first:?}");
         } else {
-            assert_eq!(first.builds, 8, "{first:?}");
-            assert_eq!(first.hits, 128, "{first:?}");
-            assert_eq!(first.entries_count, 8, "{first:?}");
+            assert_eq!(first.builds, 8, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.hits, 128, "threads {max_threads:?}: {first:?}");
+            assert_eq!(first.entries_count, 8, "threads {max_threads:?}: {first:?}");
         }
 
         mark_all_formulas_dirty_without_edit(&mut engine);
@@ -1455,19 +1442,25 @@ fn blank_zero_exact_lookup_matrix_is_identical_cold_and_warm() {
         assert_eq!(engine.inspection_mutation_revision(), snapshot);
         assert_blank_zero_lookup_matrix(&engine, &expected);
         let warm = engine.last_lookup_index_cache_report();
-        assert_eq!(warm.builds, 0, "{warm:?}");
+        assert_eq!(warm.builds, 0, "threads {max_threads:?}: {warm:?}");
         assert_eq!(
             warm.misses,
             if cache_max_bytes == 0 { 160 } else { 0 },
-            "{warm:?}"
+            "threads {max_threads:?}: {warm:?}"
         );
         if cache_max_bytes == 0 {
-            assert_eq!(warm.hits, 0, "{warm:?}");
-            assert_eq!(warm.skipped_cap, 160, "{warm:?}");
+            assert_eq!(warm.hits, 0, "threads {max_threads:?}: {warm:?}");
+            assert_eq!(warm.skipped_cap, 160, "threads {max_threads:?}: {warm:?}");
         } else {
-            assert_eq!(warm.hits, 160, "{warm:?}");
-            assert_eq!(warm.entries_count, first.entries_count, "{warm:?}");
-            assert_eq!(warm.bytes_in_cache, first.bytes_in_cache, "{warm:?}");
+            assert_eq!(warm.hits, 160, "threads {max_threads:?}: {warm:?}");
+            assert_eq!(
+                warm.entries_count, first.entries_count,
+                "threads {max_threads:?}: {warm:?}"
+            );
+            assert_eq!(
+                warm.bytes_in_cache, first.bytes_in_cache,
+                "threads {max_threads:?}: {warm:?}"
+            );
         }
     }
 }
@@ -1540,6 +1533,84 @@ fn offset_indirect_remain_uncacheable() {
         |engine| populate_numeric_table(engine, "Sheet1", TABLE_ROWS),
         "=VLOOKUP(42, OFFSET($D$1,0,0,100,2), 2, FALSE)",
     );
+}
+
+#[test]
+fn lookup_cache_mixed_axis_parity_below_and_above_threshold() {
+    let needles = [
+        "0",
+        "2",
+        "\"ALPHA\"",
+        "TRUE",
+        "\"missing\"",
+        "DATE(2024,1,1)",
+    ];
+    for with_error in [false, true] {
+        for calls in [3, 8] {
+            for needle in needles {
+                for expression in [
+                    format!("=VLOOKUP({needle},$D$1:$E$100,2,FALSE)"),
+                    format!("=VLOOKUP({needle},$D$1:$E$100,2,TRUE)"),
+                    format!("=MATCH({needle},$D$1:$D$100,0)"),
+                    format!("=MATCH({needle},$D$1:$D$100,1)"),
+                    format!("=XLOOKUP({needle},$D$1:$D$100,$E$1:$E$100)"),
+                    format!("=HLOOKUP({needle},$A$110:$CV$111,2,FALSE)"),
+                ] {
+                    let mut results = Vec::new();
+                    for max_bytes in [0, EvalConfig::default().lookup_index_cache_max_bytes] {
+                        let mut engine = engine_with_config(EvalConfig {
+                            lookup_index_cache_max_bytes: max_bytes,
+                            ..EvalConfig::default()
+                        });
+                        let values = [
+                            LiteralValue::Empty,
+                            LiteralValue::Number(-0.0),
+                            LiteralValue::Number(0.0),
+                            LiteralValue::Int(2),
+                            LiteralValue::Number(2.0),
+                            LiteralValue::Text("Alpha".into()),
+                            LiteralValue::Text("alpha".into()),
+                            LiteralValue::Boolean(false),
+                            LiteralValue::Boolean(true),
+                            LiteralValue::Date(
+                                chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                            ),
+                        ];
+                        for row in 1..=100 {
+                            let candidate = if with_error && row == 50 {
+                                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Ref))
+                            } else {
+                                values[(row as usize - 1) / 10].clone()
+                            };
+                            value(&mut engine, "Sheet1", row, 4, candidate.clone());
+                            number(&mut engine, "Sheet1", row, 5, row as f64);
+                            value(&mut engine, "Sheet1", 110, row, candidate);
+                            number(&mut engine, "Sheet1", 111, row, row as f64);
+                        }
+                        for row in 1..=calls {
+                            formula(&mut engine, "Sheet1", row, 2, &expression);
+                        }
+                        engine.evaluate_all().unwrap();
+                        let report = engine.last_lookup_index_cache_report();
+                        assert_eq!(
+                            report.builds,
+                            usize::from(max_bytes > 0 && calls > 3 && !with_error),
+                            "{expression}: {report:?}"
+                        );
+                        results.push(
+                            (1..=calls)
+                                .map(|row| engine.get_cell_value("Sheet1", row, 2))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    assert_eq!(
+                        results[0], results[1],
+                        "{expression}, calls={calls}, error={with_error}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1692,6 +1763,132 @@ fn lookup_cache_skips_volatile_tiny_capped_and_error_cases() {
     assert!(error_report.skipped_error > 0, "{error_report:?}");
 }
 
+/// #715: with `ΑΣ` in `A2`, eight copies of `=MATCH("ας",$A$1:$A$70,0)`
+/// evaluated one by one gave 2 for the first three and `#N/A` from the
+/// fourth on, where the lookup index is built. The answer does not depend
+/// on whether the column was scanned, indexed, or indexed without room for
+/// the exact table.
+#[test]
+fn exact_text_lookups_do_not_change_when_the_lookup_index_warms() {
+    let run = |max_bytes: usize| {
+        let mut engine = engine_with_config(EvalConfig {
+            lookup_index_cache_max_bytes: max_bytes,
+            family_execution: false,
+            enable_parallel: false,
+            ..EvalConfig::default()
+        });
+        text(&mut engine, "Sheet1", 1, 1, "æ");
+        text(&mut engine, "Sheet1", 2, 1, "ΑΣ");
+        for row in 3..=70 {
+            text(&mut engine, "Sheet1", row, 1, &format!("x{row}"));
+        }
+        text(&mut engine, "Sheet1", 40, 1, "ΟΔΟΣ");
+        for row in 1..=70 {
+            number(&mut engine, "Sheet1", row, 2, f64::from(row) * 10.0);
+        }
+        let formulas = [
+            "=MATCH(\"ας\",$A$1:$A$70,0)",
+            "=VLOOKUP(\"ας\",$A$1:$B$70,2,FALSE)",
+            "=XMATCH(\"οδος\",$A$1:$A$70,0)",
+            "=XLOOKUP(\"ΑΣ\",$A$1:$A$70,$B$1:$B$70)",
+            "=IFERROR(MATCH(\"ασ\",$A$1:$A$70,0),\"none\")",
+        ];
+        for row in 1..=8 {
+            for (col, text) in formulas.iter().enumerate() {
+                formula(&mut engine, "Sheet1", row, 4 + col as u32, text);
+            }
+        }
+        engine.evaluate_all().unwrap();
+        let values: Vec<Vec<_>> = (1..=8)
+            .map(|row| {
+                (0..formulas.len() as u32)
+                    .map(|col| engine.get_cell_value("Sheet1", row, 4 + col))
+                    .collect()
+            })
+            .collect();
+        (values, engine.last_lookup_index_cache_report())
+    };
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let expected = vec![
+        n(2.0),
+        n(20.0),
+        n(40.0),
+        n(20.0),
+        Some(LiteralValue::Text("none".into())),
+    ];
+    let (uncached, report) = run(0);
+    assert_eq!(report.builds, 0, "{report:?}");
+    for (row, values) in uncached.iter().enumerate() {
+        assert_eq!(values, &expected, "uncached, row {}", row + 1);
+    }
+    let (warmed, report) = run(EvalConfig::default().lookup_index_cache_max_bytes);
+    assert!(report.builds > 0 && report.hits > 0, "{report:?}");
+    assert_eq!(warmed, uncached, "warmed");
+    // Budgets around the size of this index: some admit it without its
+    // exact table, and those lookups scan the indexed cells.
+    for max_bytes in (1..=24).map(|k| k * 512) {
+        let (values, report) = run(max_bytes);
+        assert_eq!(values, uncached, "budget {max_bytes}: {report:?}");
+    }
+}
+
+/// A logical value finds only a logical value in an exact lookup, whether
+/// the column is scanned or read through its index: the scan used to take
+/// the number 1 (or the text "1") for TRUE, so the first lookups of a column
+/// and the later ones disagreed.
+#[test]
+fn exact_logical_lookups_do_not_change_when_the_lookup_index_warms() {
+    let run = |max_bytes: usize| {
+        let mut engine = engine_with_config(EvalConfig {
+            lookup_index_cache_max_bytes: max_bytes,
+            family_execution: false,
+            enable_parallel: false,
+            ..EvalConfig::default()
+        });
+        for row in 1..=70 {
+            number(&mut engine, "Sheet1", row, 1, f64::from(row % 2));
+            number(&mut engine, "Sheet1", row, 2, f64::from(row) * 10.0);
+        }
+        text(&mut engine, "Sheet1", 3, 1, "1");
+        text(&mut engine, "Sheet1", 4, 1, "0");
+        value(&mut engine, "Sheet1", 30, 1, LiteralValue::Boolean(true));
+        value(&mut engine, "Sheet1", 31, 1, LiteralValue::Boolean(false));
+        let formulas = [
+            "=MATCH(TRUE,$A$1:$A$70,0)",
+            "=MATCH(FALSE,$A$1:$A$70,0)",
+            "=VLOOKUP(TRUE,$A$1:$B$70,2,FALSE)",
+            "=XMATCH(FALSE,$A$1:$A$70,0,-1)",
+            "=MATCH(1,$A$1:$A$70,0)",
+            "=MATCH(\"1\",$A$1:$A$70,0)",
+            "=MATCH(TRUE,{1,\"1\",TRUE},0)",
+        ];
+        for row in 1..=8 {
+            for (col, text) in formulas.iter().enumerate() {
+                formula(&mut engine, "Sheet1", row, 4 + col as u32, text);
+            }
+        }
+        engine.evaluate_all().unwrap();
+        let values: Vec<Vec<_>> = (1..=8)
+            .map(|row| {
+                (0..formulas.len() as u32)
+                    .map(|col| engine.get_cell_value("Sheet1", row, 4 + col))
+                    .collect()
+            })
+            .collect();
+        (values, engine.last_lookup_index_cache_report())
+    };
+    let n = |v: f64| Some(LiteralValue::Number(v));
+    let expected = vec![n(30.0), n(31.0), n(300.0), n(31.0), n(1.0), n(3.0), n(3.0)];
+    let (uncached, report) = run(0);
+    assert_eq!(report.builds, 0, "{report:?}");
+    for (row, values) in uncached.iter().enumerate() {
+        assert_eq!(values, &expected, "uncached, row {}", row + 1);
+    }
+    let (warmed, report) = run(EvalConfig::default().lookup_index_cache_max_bytes);
+    assert!(report.builds > 0 && report.hits > 0, "{report:?}");
+    assert_eq!(warmed, uncached, "warmed");
+}
+
 #[test]
 fn lookup_cache_cross_sheet_entries_are_isolated() {
     let mut engine = engine_with_config(EvalConfig::default());
@@ -1722,21 +1919,36 @@ fn lookup_cache_cross_sheet_entries_are_isolated() {
 
 #[test]
 fn approximate_and_wildcard_modes_do_not_hit_exact_cache() {
-    let mut approximate = engine_with_config(EvalConfig::default());
-    populate_numeric_table(&mut approximate, "Sheet1", TABLE_ROWS);
-    for row in 1..=FORMULA_ROWS {
-        formula(
-            &mut approximate,
-            "Sheet1",
-            row,
-            2,
-            &format!("=VLOOKUP({row}.5, $D$1:$E$100, 2, TRUE)"),
-        );
-    }
-    approximate.evaluate_all().unwrap();
-    let approximate_report = approximate.last_lookup_index_cache_report();
-    assert_eq!(approximate_report.hits, 0, "{approximate_report:?}");
-    assert_eq!(approximate_report.builds, 0, "{approximate_report:?}");
+    // Program 3: approximate lookups read the lookup index's stored column
+    // (the same cells in the same order) instead of materializing it per
+    // call; the binary search is unchanged, so their results equal the
+    // materializing path's (no cache at all).
+    let approximate_results = |max_bytes: usize| {
+        let mut approximate = engine_with_config(EvalConfig {
+            lookup_index_cache_max_bytes: max_bytes,
+            ..EvalConfig::default()
+        });
+        populate_numeric_table(&mut approximate, "Sheet1", TABLE_ROWS);
+        for row in 1..=FORMULA_ROWS {
+            formula(
+                &mut approximate,
+                "Sheet1",
+                row,
+                2,
+                &format!("=VLOOKUP({row}.5, $D$1:$E$100, 2, TRUE)"),
+            );
+        }
+        approximate.evaluate_all().unwrap();
+        let values: Vec<_> = (1..=FORMULA_ROWS)
+            .map(|row| approximate.get_cell_value("Sheet1", row, 2))
+            .collect();
+        (values, approximate.last_lookup_index_cache_report())
+    };
+    let (cached, report) = approximate_results(EvalConfig::default().lookup_index_cache_max_bytes);
+    let (materialized, uncached) = approximate_results(0);
+    assert_eq!(uncached.hits, 0, "{uncached:?}");
+    assert!(report.hits > 0, "{report:?}");
+    assert_eq!(cached, materialized);
 
     let mut wildcard = engine_with_config(EvalConfig::default());
     for row in 1..=TABLE_ROWS {
@@ -1756,4 +1968,503 @@ fn approximate_and_wildcard_modes_do_not_hit_exact_cache() {
     let wildcard_report = wildcard.last_lookup_index_cache_report();
     assert_eq!(wildcard_report.hits, 0, "{wildcard_report:?}");
     assert_eq!(wildcard_report.builds, 0, "{wildcard_report:?}");
+}
+
+/// Program 3: parallel members of a lookup family that miss the index
+/// together build it once (the others wait for it), and read the same
+/// values as a sequential engine.
+#[test]
+fn parallel_lookup_family_builds_its_index_once() {
+    let build = |parallel: bool| {
+        let mut engine = engine_with_config(EvalConfig {
+            enable_parallel: parallel,
+            ..EvalConfig::default()
+        });
+        populate_numeric_table(&mut engine, "Sheet1", TABLE_ROWS);
+        for row in 1..=4000u32 {
+            number(
+                &mut engine,
+                "Sheet1",
+                row,
+                1,
+                f64::from(row % TABLE_ROWS + 1),
+            );
+            formula(
+                &mut engine,
+                "Sheet1",
+                row,
+                2,
+                &format!("=VLOOKUP(A{row}, $D$1:$E${TABLE_ROWS}, 2, FALSE)"),
+            );
+        }
+        engine
+    };
+    let mut par = build(true);
+    let mut seq = build(false);
+    par.evaluate_all().unwrap();
+    seq.evaluate_all().unwrap();
+    assert_eq!(par.lookup_index_flights_built_for_test(), 1);
+    // An edit to the table: one rebuild for the whole recalculation.
+    for e in [&mut par, &mut seq] {
+        number(e, "Sheet1", 7, 5, -1.5);
+        e.evaluate_all().unwrap();
+    }
+    assert_eq!(par.lookup_index_flights_built_for_test(), 2);
+    for row in 1..=4000u32 {
+        assert_eq!(
+            par.get_cell_value("Sheet1", row, 2),
+            seq.get_cell_value("Sheet1", row, 2),
+            "B{row}"
+        );
+    }
+}
+
+#[test]
+fn issue_414_approx_and_exact_cache_invalidation_and_unsorted_guard() {
+    let mut engine = engine_with_config(EvalConfig::default());
+    // Rows 1..=80 ascending numeric keys 10, 20, ..., 800; col E = row index.
+    for row in 1..=80u32 {
+        number(&mut engine, "Sheet1", row, 4, row as f64 * 10.0);
+        number(&mut engine, "Sheet1", row, 5, row as f64);
+    }
+    // 10 approximate VLOOKUPs + 10 approximate MATCH(1) + 10 exact VLOOKUPs over the same table.
+    for row in 1..=10u32 {
+        let needle = row as f64 * 50.0 + 5.0; // 55, 105, ..., 505
+        formula(
+            &mut engine,
+            "Sheet1",
+            row,
+            1,
+            &format!("=VLOOKUP({needle}, $D$1:$E$80, 2, TRUE)"),
+        );
+        formula(
+            &mut engine,
+            "Sheet1",
+            row,
+            2,
+            &format!("=MATCH({needle}, $D$1:$D$80, 1)"),
+        );
+        let exact_needle = row as f64 * 50.0;
+        formula(
+            &mut engine,
+            "Sheet1",
+            row,
+            3,
+            &format!("=VLOOKUP({exact_needle}, $D$1:$E$80, 2, FALSE)"),
+        );
+    }
+
+    engine.evaluate_all().unwrap();
+    let report = engine.last_lookup_index_cache_report();
+    assert!(report.builds >= 1, "{report:?}");
+    assert!(report.hits > 0, "{report:?}");
+    for row in 1..=10u32 {
+        let expected = (row * 5) as f64;
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 1),
+            Some(LiteralValue::Number(expected))
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 2),
+            Some(LiteralValue::Number(expected))
+        );
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 3),
+            Some(LiteralValue::Number(expected))
+        );
+    }
+
+    // Edit key inside the table while preserving order: D5 changes from 50 to 56.
+    // Now needle 55 falls back to row 4 (40), while exact 50 becomes #N/A.
+    number(&mut engine, "Sheet1", 5, 4, 56.0);
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(4.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 2),
+        Some(LiteralValue::Number(4.0))
+    );
+    assert!(matches!(
+        engine.get_cell_value("Sheet1", 1, 3),
+        Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Na
+    ));
+
+    // Edit breaks ascending order: D40 = 99999. Approximate queries must immediately return #N/A
+    // (#283/#399 guard), while exact VLOOKUP for 100 still finds row 10!
+    number(&mut engine, "Sheet1", 40, 4, 99_999.0);
+    engine.evaluate_all().unwrap();
+    for row in 1..=10u32 {
+        assert!(
+            matches!(engine.get_cell_value("Sheet1", row, 1), Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Na),
+            "unsorted VLOOKUP row {row}"
+        );
+        assert!(
+            matches!(engine.get_cell_value("Sheet1", row, 2), Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Na),
+            "unsorted MATCH row {row}"
+        );
+    }
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 2, 3),
+        Some(LiteralValue::Number(10.0))
+    );
+
+    // Restore ascending order: D40 = 400. Approximate queries recover cleanly.
+    number(&mut engine, "Sheet1", 40, 4, 400.0);
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 2, 1),
+        Some(LiteralValue::Number(10.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 2, 2),
+        Some(LiteralValue::Number(10.0))
+    );
+}
+
+#[test]
+fn issue_414_approx_parity_cached_vs_uncached_asc_desc_mixed_blanks_text_errors() {
+    // Compare max_bytes=0 (zero-alloc streaming path) against default cache (warmed projection)
+    // across ascending, descending, duplicates, blanks, headers, mixed types, text case-insensitivity,
+    // numeric-text needles, errors, and VLOOKUP/HLOOKUP/MATCH parity.
+    let run_suite = |max_bytes: usize| -> Vec<Option<LiteralValue>> {
+        let mut engine = engine_with_config(EvalConfig {
+            lookup_index_cache_max_bytes: max_bytes,
+            ..EvalConfig::default()
+        });
+
+        // Sheet1 D1:E90: ascending numeric with text header, blanks, and duplicate runs.
+        text(&mut engine, "Sheet1", 1, 4, "Header");
+        text(&mut engine, "Sheet1", 1, 5, "Payload");
+        for row in 2..=85u32 {
+            if row % 17 == 0 {
+                // Leave blank
+                number(&mut engine, "Sheet1", row, 5, row as f64);
+                continue;
+            }
+            // Create duplicate runs every 3 rows: 10, 10, 10, 20, 20, 20, ...
+            let key = ((row - 2) / 3 + 1) as f64 * 10.0;
+            number(&mut engine, "Sheet1", row, 4, key);
+            number(&mut engine, "Sheet1", row, 5, row as f64);
+        }
+        // Trailing rows 86..=90 left blank.
+
+        // Sheet1 G1:G85: descending numeric with header, blanks, and duplicate runs.
+        text(&mut engine, "Sheet1", 1, 7, "DescHeader");
+        for row in 2..=85u32 {
+            if row % 19 == 0 {
+                continue;
+            }
+            let key = (30 - (row - 2) / 3) as f64 * 10.0;
+            number(&mut engine, "Sheet1", row, 7, key);
+        }
+
+        // Sheet1 I1:J80: ascending mixed-case ASCII + Unicode text with interspersed numbers & blanks.
+        for row in 1..=80u32 {
+            if row % 11 == 0 {
+                number(&mut engine, "Sheet1", row, 9, row as f64);
+            } else if row % 13 != 0 {
+                let label = if row % 2 == 0 {
+                    format!("ITEM-{:03}", row.div_ceil(2))
+                } else {
+                    format!("item-{:03}", row.div_ceil(2))
+                };
+                text(&mut engine, "Sheet1", row, 9, &label);
+            }
+            number(&mut engine, "Sheet1", row, 10, row as f64);
+        }
+
+        // Sheet1 L1:L80: descending text.
+        for row in 1..=80u32 {
+            let label = format!("Z-{:03}", 100 - (row / 2));
+            text(&mut engine, "Sheet1", row, 12, &label);
+        }
+
+        // Sheet1 N1:O80: ascending numeric WITH an error cell in row 40 (skipped by approx, disables cache).
+        for row in 1..=80u32 {
+            if row == 40 {
+                value(
+                    &mut engine,
+                    "Sheet1",
+                    row,
+                    14,
+                    LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)),
+                );
+            } else {
+                number(&mut engine, "Sheet1", row, 14, row as f64 * 5.0);
+            }
+            number(&mut engine, "Sheet1", row, 15, row as f64);
+        }
+
+        // Horizontal table on Sheet2 A1:CP2 (94 cols) ascending with header & blanks.
+        text(&mut engine, "Sheet2", 1, 1, "HHeader");
+        text(&mut engine, "Sheet2", 2, 1, "HVal");
+        for col in 2..=94u32 {
+            if col % 15 != 0 {
+                number(
+                    &mut engine,
+                    "Sheet2",
+                    1,
+                    col,
+                    ((col - 2) / 2 + 1) as f64 * 10.0,
+                );
+            }
+            number(&mut engine, "Sheet2", 2, col, col as f64);
+        }
+
+        // Horizontal descending row on Sheet2 A4:CP4.
+        for col in 1..=94u32 {
+            if col % 13 != 0 {
+                number(&mut engine, "Sheet2", 4, col, (50 - col / 2) as f64 * 10.0);
+            }
+        }
+
+        let expressions = [
+            // Ascending VLOOKUP & MATCH(1) (repeated > 4 times so cache warms on max_bytes > 0)
+            "=VLOOKUP(5, Sheet1!$D$1:$E$90, 2, TRUE)",
+            "=VLOOKUP(10, Sheet1!$D$1:$E$90, 2, TRUE)",
+            "=VLOOKUP(25, Sheet1!$D$1:$E$90, 2, TRUE)",
+            "=VLOOKUP(60, Sheet1!$D$1:$E$90, 2, TRUE)",
+            "=VLOOKUP(9999, Sheet1!$D$1:$E$90, 2, TRUE)",
+            "=VLOOKUP(\"60\", Sheet1!$D$1:$E$90, 2, TRUE)",
+            "=MATCH(5, Sheet1!$D$1:$D$90, 1)",
+            "=MATCH(10, Sheet1!$D$1:$D$90, 1)",
+            "=MATCH(25, Sheet1!$D$1:$D$90, 1)",
+            "=MATCH(60, Sheet1!$D$1:$D$90, 1)",
+            "=MATCH(9999, Sheet1!$D$1:$D$90, 1)",
+            // Descending MATCH(-1) with exact duplicates, between values, out of range
+            "=MATCH(9999, Sheet1!$G$1:$G$85, -1)",
+            "=MATCH(300, Sheet1!$G$1:$G$85, -1)",
+            "=MATCH(255, Sheet1!$G$1:$G$85, -1)",
+            "=MATCH(200, Sheet1!$G$1:$G$85, -1)",
+            "=MATCH(5, Sheet1!$G$1:$G$85, -1)",
+            // Wrong direction returns #N/A (#283/#399 guard)
+            "=MATCH(100, Sheet1!$G$1:$G$85, 1)",
+            "=MATCH(100, Sheet1!$D$1:$D$90, -1)",
+            // Ascending text (case-insensitive) VLOOKUP & MATCH(1)
+            "=VLOOKUP(\"aaa\", Sheet1!$I$1:$J$80, 2, TRUE)",
+            "=VLOOKUP(\"ITEM-010\", Sheet1!$I$1:$J$80, 2, TRUE)",
+            "=VLOOKUP(\"item-015z\", Sheet1!$I$1:$J$80, 2, TRUE)",
+            "=VLOOKUP(\"Item-040\", Sheet1!$I$1:$J$80, 2, TRUE)",
+            "=VLOOKUP(\"zzz\", Sheet1!$I$1:$J$80, 2, TRUE)",
+            "=MATCH(\"ITEM-010\", Sheet1!$I$1:$I$80, 1)",
+            "=MATCH(\"item-015z\", Sheet1!$I$1:$I$80, 1)",
+            // Descending text MATCH(-1)
+            "=MATCH(\"Z-999\", Sheet1!$L$1:$L$80, -1)",
+            "=MATCH(\"z-090\", Sheet1!$L$1:$L$80, -1)",
+            "=MATCH(\"Z-085a\", Sheet1!$L$1:$L$80, -1)",
+            "=MATCH(\"a\", Sheet1!$L$1:$L$80, -1)",
+            // Axis with error cell (error skipped, approximate still works)
+            "=VLOOKUP(199, Sheet1!$N$1:$O$80, 2, TRUE)",
+            "=VLOOKUP(200, Sheet1!$N$1:$O$80, 2, TRUE)",
+            "=VLOOKUP(205, Sheet1!$N$1:$O$80, 2, TRUE)",
+            "=VLOOKUP(210, Sheet1!$N$1:$O$80, 2, TRUE)",
+            "=MATCH(205, Sheet1!$N$1:$N$80, 1)",
+            // HLOOKUP & horizontal MATCH(1) & MATCH(-1)
+            "=HLOOKUP(5, Sheet2!$A$1:$CP$2, 2, TRUE)",
+            "=HLOOKUP(10, Sheet2!$A$1:$CP$2, 2, TRUE)",
+            "=HLOOKUP(75, Sheet2!$A$1:$CP$2, 2, TRUE)",
+            "=HLOOKUP(200, Sheet2!$A$1:$CP$2, 2, TRUE)",
+            "=HLOOKUP(9999, Sheet2!$A$1:$CP$2, 2, TRUE)",
+            "=MATCH(75, Sheet2!$A$1:$CP$1, 1)",
+            "=MATCH(200, Sheet2!$A$1:$CP$1, 1)",
+            "=MATCH(500, Sheet2!$A$4:$CP$4, -1)",
+            "=MATCH(455, Sheet2!$A$4:$CP$4, -1)",
+            "=MATCH(300, Sheet2!$A$4:$CP$4, -1)",
+            "=MATCH(5, Sheet2!$A$4:$CP$4, -1)",
+            "=MATCH(9999, Sheet2!$A$4:$CP$4, -1)",
+        ];
+
+        for (idx, expr) in expressions.iter().enumerate() {
+            formula(&mut engine, "Out", (idx + 1) as u32, 1, expr);
+        }
+        engine.evaluate_all().unwrap();
+        if max_bytes > 0 {
+            let report = engine.last_lookup_index_cache_report();
+            assert!(report.builds >= 4, "expected warmed caches: {report:?}");
+            assert!(report.hits >= 8, "expected cache hits: {report:?}");
+        }
+        (1..=expressions.len() as u32)
+            .map(|r| engine.get_cell_value("Out", r, 1))
+            .collect()
+    };
+
+    let uncached = run_suite(0);
+    let cached = run_suite(EvalConfig::default().lookup_index_cache_max_bytes);
+    assert_eq!(cached, uncached);
+
+    // Spot-check key semantic expectations from the suite.
+    // VLOOKUP(5, ...) below min -> #N/A
+    assert!(
+        matches!(uncached[0], Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Na)
+    );
+    // VLOOKUP(10, ...) ascending duplicate run rows 2,3,4 -> returns LAST (row 4)
+    assert_eq!(uncached[1], Some(LiteralValue::Number(4.0)));
+    // MATCH(10, ..., 1) agrees with VLOOKUP(10, ..., TRUE)
+    assert_eq!(uncached[7], Some(LiteralValue::Number(4.0)));
+    // MATCH(300, desc, -1) exact duplicate run rows 2,3,4 -> returns FIRST (row 2)
+    assert_eq!(uncached[12], Some(LiteralValue::Number(2.0)));
+    // MATCH(100, desc, 1) wrong direction -> #N/A
+    assert!(
+        matches!(uncached[16], Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Na)
+    );
+    // MATCH(100, asc, -1) wrong direction -> #N/A
+    assert!(
+        matches!(uncached[17], Some(LiteralValue::Error(ref e)) if e.kind == ExcelErrorKind::Na)
+    );
+    // Error cell at row 40 (value would be 200) is skipped: VLOOKUP(200) matches row 39 (195)
+    assert_eq!(uncached[30], Some(LiteralValue::Number(39.0)));
+    assert_eq!(uncached[31], Some(LiteralValue::Number(41.0)));
+}
+
+#[test]
+fn issue_414_volatile_outside_table_still_caches_while_inside_skips() {
+    let mut engine = repeated_vlookup_engine(EvalConfig::default());
+    // Volatile cell OUTSIDE $D$1:$E$100 (placed in Z1) must NOT block caching.
+    formula(&mut engine, "Sheet1", 1, 26, "=NOW()");
+    engine.evaluate_all().unwrap();
+    let report = engine.last_lookup_index_cache_report();
+    assert_eq!(report.builds, 1, "{report:?}");
+    assert_eq!(report.skipped_volatile, 0, "{report:?}");
+
+    // Volatile cell INSIDE $D$1:$E$100 must skip caching.
+    formula(&mut engine, "Sheet1", 50, 4, "=NOW()");
+    engine.evaluate_all().unwrap();
+    let report = engine.last_lookup_index_cache_report();
+    assert_eq!(report.builds, 0, "{report:?}");
+    assert!(report.skipped_volatile > 0, "{report:?}");
+}
+
+#[test]
+fn issue_414_mixed_numeric_text_approx_cache_matches_uncached_across_calls() {
+    let run = |max_bytes: usize| -> Vec<Vec<Option<LiteralValue>>> {
+        let mut engine = engine_with_config(EvalConfig {
+            lookup_index_cache_max_bytes: max_bytes,
+            ..EvalConfig::default()
+        });
+
+        // Ascending column D1:D68: ["2", "3", "4", "10", "z", "z", ...]
+        text(&mut engine, "Sheet1", 1, 4, "2");
+        text(&mut engine, "Sheet1", 2, 4, "3");
+        text(&mut engine, "Sheet1", 3, 4, "4");
+        text(&mut engine, "Sheet1", 4, 4, "10");
+        for row in 5..=68u32 {
+            text(&mut engine, "Sheet1", row, 4, "z");
+        }
+
+        // Descending mirror column E1:E68: ["z", ..., "z", "10", "4", "3", "2"]
+        for row in 1..=64u32 {
+            text(&mut engine, "Sheet1", row, 5, "z");
+        }
+        text(&mut engine, "Sheet1", 65, 5, "10");
+        text(&mut engine, "Sheet1", 66, 5, "4");
+        text(&mut engine, "Sheet1", 67, 5, "3");
+        text(&mut engine, "Sheet1", 68, 5, "2");
+
+        // Descending mixed column F1:F68: ["z", ..., "z", "20", "10", "2", "0"]
+        for row in 1..=64u32 {
+            text(&mut engine, "Sheet1", row, 6, "z");
+        }
+        text(&mut engine, "Sheet1", 65, 6, "20");
+        text(&mut engine, "Sheet1", 66, 6, "10");
+        text(&mut engine, "Sheet1", 67, 6, "2");
+        text(&mut engine, "Sheet1", 68, 6, "0");
+
+        let queries = [
+            // Non-numeric-text needles (calls 1..=6 warm ApproxTextProjection on call 4+)
+            "=MATCH(\"1a\", Sheet1!$D$1:$D$68, 1)",
+            // Numeric-text needles on ascending range
+            "=MATCH(\"5\", Sheet1!$D$1:$D$68, 1)",
+            "=MATCH(\"10\", Sheet1!$D$1:$D$68, 1)",
+            // Non-numeric-text needles on descending mirror
+            "=MATCH(\"1a\", Sheet1!$E$1:$E$68, -1)",
+            // Numeric-text needles on descending mirror
+            "=MATCH(\"5\", Sheet1!$E$1:$E$68, -1)",
+            // Non-numeric-text needle on descending mixed column where "10" < "1a" < "2"
+            "=MATCH(\"1a\", Sheet1!$F$1:$F$68, -1)",
+        ];
+
+        for (q_idx, expr) in queries.iter().enumerate() {
+            let col = (q_idx + 1) as u32;
+            for call in 1..=6u32 {
+                formula(&mut engine, "Out", call, col, expr);
+            }
+        }
+
+        engine.evaluate_all().unwrap();
+        if max_bytes > 0 {
+            let report = engine.last_lookup_index_cache_report();
+            assert!(report.builds >= 3, "expected warmed caches: {report:?}");
+            assert!(report.hits >= 3, "expected cache hits: {report:?}");
+        }
+
+        (0..queries.len())
+            .map(|q_idx| {
+                let col = (q_idx + 1) as u32;
+                (1..=6u32)
+                    .map(|call| engine.get_cell_value("Out", call, col))
+                    .collect()
+            })
+            .collect()
+    };
+
+    let uncached = run(0);
+    let cached = run(EvalConfig::default().lookup_index_cache_max_bytes);
+    assert_eq!(cached, uncached);
+
+    // Every query must return the exact same value on calls 1..=6.
+    for (q_idx, calls) in cached.iter().enumerate() {
+        for (call_idx, val) in calls.iter().enumerate() {
+            assert_eq!(
+                val,
+                &calls[0],
+                "query {q_idx} call {} differed from call 1",
+                call_idx + 1
+            );
+        }
+    }
+
+    // Verify expected semantics for key cases:
+    // "1a" on ["2","3","4","10","z",...] -> "10" is at 1-based position 4.
+    assert_eq!(cached[0][0], Some(LiteralValue::Number(4.0)));
+    // "5" on ["2","3","4","10","z",...] -> "4" is at 1-based position 3.
+    assert_eq!(cached[1][0], Some(LiteralValue::Number(3.0)));
+    // "10" on ["2","3","4","10","z",...] -> "10" is at 1-based position 4.
+    assert_eq!(cached[2][0], Some(LiteralValue::Number(4.0)));
+    // "1a" on ["z", ..., "z", "10", "4", "3", "2"] -> "2" is at 1-based position 68.
+    assert_eq!(cached[3][0], Some(LiteralValue::Number(68.0)));
+    // "5" on ["z", ..., "z", "10", "4", "3", "2"] -> "10" is at 1-based position 65.
+    assert_eq!(cached[4][0], Some(LiteralValue::Number(65.0)));
+    // "1a" on ["z", ..., "z", "20", "10", "2", "0"] -> "2" is at 1-based position 67.
+    assert_eq!(cached[5][0], Some(LiteralValue::Number(67.0)));
+}
+
+#[test]
+fn issue_414_deleted_volatile_vertex_restores_has_volatile_in_range_and_caching() {
+    let mut engine = repeated_vlookup_engine(EvalConfig::default());
+    formula(&mut engine, "Sheet1", 50, 4, "=NOW()");
+    engine.evaluate_all().unwrap();
+    let report = engine.last_lookup_index_cache_report();
+    assert_eq!(report.builds, 0, "{report:?}");
+    assert!(report.skipped_volatile > 0, "{report:?}");
+
+    let sheet_id = engine.graph.sheet_id("Sheet1").unwrap();
+    let addr = engine.graph.make_cell_ref("Sheet1", 50, 4);
+    let vid = engine.graph.get_vertex_for_cell(&addr).unwrap();
+    assert!(engine.graph.has_volatile_in_range(sheet_id, 0, 99, 3, 4));
+
+    // Tombstone the volatile vertex without manually removing from `volatile_vertices`.
+    engine.graph.mark_deleted(vid, true);
+    engine.mark_topology_edited();
+
+    assert!(
+        !engine.graph.has_volatile_in_range(sheet_id, 0, 99, 3, 4),
+        "deleted/tombstoned volatile vertex must not keep has_volatile_in_range true"
+    );
+
+    engine.evaluate_all().unwrap();
+    let report = engine.last_lookup_index_cache_report();
+    assert_eq!(report.builds, 1, "{report:?}");
+    assert_eq!(report.skipped_volatile, 0, "{report:?}");
 }

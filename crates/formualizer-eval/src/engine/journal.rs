@@ -162,15 +162,35 @@ impl GraphUndoBatch {
     }
 
     pub fn undo(&self, graph: &mut DependencyGraph) -> Result<(), EditorError> {
+        graph.begin_deferred_dirty();
+        graph.authority_set_replay(crate::engine::authority::history::Replay::Undo);
+        let replayed = self.undo_events(graph);
+        graph.authority_set_replay(crate::engine::authority::history::Replay::Forward);
+        let _ = graph.end_deferred_dirty();
+        replayed
+    }
+
+    fn undo_events(&self, graph: &mut DependencyGraph) -> Result<(), EditorError> {
         let mut editor = VertexEditor::new(graph);
         let mut compound_stack: Vec<usize> = Vec::new();
-        for ev in self.events.iter().rev() {
+        for (i, ev) in self.events.iter().enumerate().rev() {
             match ev {
-                ChangeEvent::CompoundEnd { depth } => compound_stack.push(*depth),
+                ChangeEvent::CompoundEnd { depth } => {
+                    compound_stack.push(*depth);
+                    if let Some(description) =
+                        crate::engine::graph::editor::change_log::compound_start_description(
+                            i,
+                            |j| &self.events[j],
+                        )
+                    {
+                        editor.inverse_compound_end(description);
+                    }
+                }
                 ChangeEvent::CompoundStart { depth, .. } => {
                     if compound_stack.last() == Some(depth) {
                         compound_stack.pop();
                     }
+                    editor.apply_inverse(ev.clone())?;
                 }
                 _ => {
                     editor.apply_inverse(ev.clone())?;
@@ -181,10 +201,15 @@ impl GraphUndoBatch {
     }
 
     pub fn redo(&self, graph: &mut DependencyGraph) -> Result<(), EditorError> {
-        for ev in &self.events {
-            apply_forward_change_event(graph, ev)?;
-        }
-        Ok(())
+        graph.begin_deferred_dirty();
+        graph.authority_set_replay(crate::engine::authority::history::Replay::Redo);
+        let replayed = self
+            .events
+            .iter()
+            .try_for_each(|ev| apply_forward_change_event(graph, ev));
+        graph.authority_set_replay(crate::engine::authority::history::Replay::Forward);
+        let _ = graph.end_deferred_dirty();
+        replayed
     }
 }
 
@@ -201,6 +226,14 @@ fn apply_forward_change_event(
         ChangeEvent::SetFormula { addr, new, .. } => {
             let mut editor = VertexEditor::new(graph);
             editor.set_cell_formula(*addr, new.clone());
+        }
+        ChangeEvent::TableResized {
+            name,
+            new_range,
+            new_empty_body,
+            ..
+        } => {
+            graph.resize_table_body(name, *new_range, *new_empty_body)?;
         }
         ChangeEvent::SetRowVisibility { .. } => {
             // Engine-level sidecar metadata; applied by Engine undo/redo orchestration.
@@ -271,12 +304,7 @@ fn apply_forward_change_event(
             let _ = editor.update_name(name, new_definition.clone(), *scope);
         }
         ChangeEvent::SpillCommitted { anchor, new, .. } => {
-            let _ = graph.commit_spill_region_atomic_with_fault(
-                *anchor,
-                new.target_cells.clone(),
-                new.values.clone(),
-                None,
-            );
+            let _ = graph.restore_spill_snapshot(*anchor, new);
         }
         ChangeEvent::SpillCleared { anchor, .. } => {
             graph.clear_spill_region(*anchor);
@@ -289,9 +317,10 @@ fn apply_forward_change_event(
             let mut editor = VertexEditor::new(graph);
             let _ = editor.remove_edge(*from, *to);
         }
-        ChangeEvent::CompoundStart { .. }
-        | ChangeEvent::CompoundEnd { .. }
-        | ChangeEvent::StagedFormulaCellChanged { .. } => {}
+        ChangeEvent::CompoundStart { description, .. } => {
+            graph.replay_structural_marker(description, true);
+        }
+        ChangeEvent::CompoundEnd { .. } | ChangeEvent::StagedFormulaCellChanged { .. } => {}
     }
     Ok(())
 }

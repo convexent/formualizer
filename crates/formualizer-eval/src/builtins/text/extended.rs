@@ -10,6 +10,9 @@ use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ArgKind, CoercionPolicy, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
+/// Largest number of decimals FIXED and DOLLAR accept (either sign), as in Excel.
+const MAX_FORMAT_DECIMALS: i32 = 127;
+
 fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, ExcelError> {
     Ok(match arg.value()? {
         CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => v,
@@ -27,14 +30,7 @@ fn coerce_text(v: &LiteralValue) -> String {
         LiteralValue::Empty => String::new(),
         LiteralValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         LiteralValue::Int(i) => i.to_string(),
-        LiteralValue::Number(f) => {
-            let s = f.to_string();
-            if s.ends_with(".0") {
-                s[..s.len() - 2].to_string()
-            } else {
-                s
-            }
-        }
+        LiteralValue::Number(f) => crate::coercion::number_to_text(*f),
         other => other.to_string(),
     }
 }
@@ -84,10 +80,10 @@ pub struct CleanFn;
 /// Variadic: false
 /// Signature: CLEAN(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for CleanFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "CLEAN"
     }
@@ -159,10 +155,10 @@ pub struct UnicharFn;
 /// Variadic: false
 /// Signature: UNICHAR(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for UnicharFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "UNICHAR"
     }
@@ -246,10 +242,10 @@ pub struct UnicodeFn;
 /// Variadic: false
 /// Signature: UNICODE(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for UnicodeFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "UNICODE"
     }
@@ -285,39 +281,89 @@ impl Function for UnicodeFn {
 // TEXTBEFORE - Return text before a delimiter
 // ============================================================================
 
-fn arg_textbefore() -> Vec<ArgSchema> {
-    vec![
-        ArgSchema {
-            kinds: smallvec::smallvec![ArgKind::Any],
-            required: true,
-            by_ref: false,
-            shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::None,
-            max: None,
-            repeating: None,
-            default: None,
+fn arg_text_delimiter() -> Vec<ArgSchema> {
+    (0..6)
+        .map(|i| ArgSchema {
+            required: i < 2,
+            ..ArgSchema::any()
+        })
+        .collect()
+}
+
+fn eval_text_delimiter<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    before: bool,
+) -> Result<CalcValue<'b>, ExcelError> {
+    if !(2..=6).contains(&args.len()) {
+        return Err(ExcelError::new_value());
+    }
+    let text_arg = |index| match scalar_text_value(&args[index])? {
+        LiteralValue::Error(error) => Err(error),
+        value => Ok(coerce_text(&value)),
+    };
+    let text = text_arg(0)?;
+    let delimiter = text_arg(1)?;
+    let optional_number =
+        |index: usize, default| match args.get(index).filter(|arg| !arg.is_omitted()) {
+            Some(arg) => coerce_num(&scalar_like_value(arg)?),
+            None => Ok(default),
+        };
+    let instance = optional_number(2, 1.0)?.trunc() as i64;
+    let match_mode = optional_number(3, 0.0)?.trunc();
+    let match_end = optional_number(4, 0.0)?.trunc();
+    if instance == 0 || !matches!(match_mode, 0.0 | 1.0) || !matches!(match_end, 0.0 | 1.0) {
+        return Err(ExcelError::new_value());
+    }
+
+    let from_end = instance < 0;
+    let nth = usize::try_from(instance.unsigned_abs() - 1).unwrap_or(usize::MAX);
+    let edge = (match_end == 1.0).then_some({
+        if from_end {
+            (0, 0)
+        } else {
+            (text.len(), text.len())
+        }
+    });
+    let position = if delimiter.is_empty() {
+        let start = if from_end { text.len() } else { 0 };
+        (nth == 0).then_some((start, start))
+    } else if match_mode == 0.0 {
+        let matches = text
+            .match_indices(&delimiter)
+            .map(|(start, matched)| (start, start + matched.len()));
+        nth_delimiter(matches, from_end, nth, edge)
+    } else {
+        let regex = regex::RegexBuilder::new(&regex::escape(&delimiter))
+            .case_insensitive(true)
+            .build()
+            .map_err(|_| ExcelError::new_value())?;
+        let matches = regex.find_iter(&text).map(|m| (m.start(), m.end()));
+        nth_delimiter(matches, from_end, nth, edge)
+    };
+
+    match position {
+        Some((start, end)) => Ok(CalcValue::Scalar(LiteralValue::Text(
+            if before { &text[..start] } else { &text[end..] }.to_owned(),
+        ))),
+        None => match args.get(5).filter(|arg| !arg.is_omitted()) {
+            Some(arg) => arg.value(),
+            None => Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new_na()))),
         },
-        ArgSchema {
-            kinds: smallvec::smallvec![ArgKind::Any],
-            required: true,
-            by_ref: false,
-            shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::None,
-            max: None,
-            repeating: None,
-            default: None,
-        },
-        ArgSchema {
-            kinds: smallvec::smallvec![ArgKind::Number],
-            required: false,
-            by_ref: false,
-            shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberLenientText,
-            max: None,
-            repeating: None,
-            default: Some(LiteralValue::Number(1.0)),
-        },
-    ]
+    }
+}
+
+fn nth_delimiter(
+    matches: impl Iterator<Item = (usize, usize)>,
+    from_end: bool,
+    nth: usize,
+    edge: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    if from_end {
+        let matches: Vec<_> = matches.collect();
+        matches.into_iter().rev().chain(edge).nth(nth)
+    } else {
+        matches.chain(edge).nth(nth)
+    }
 }
 
 #[derive(Debug)]
@@ -325,10 +371,11 @@ pub struct TextBeforeFn;
 /// Returns text that appears before a delimiter.
 ///
 /// # Remarks
-/// - Delimiter matching is case-sensitive.
+/// - Delimiter matching is case-sensitive by default. Set `match_mode` to 1 to ignore case.
 /// - `instance_num` defaults to `1`; negative instances search from the end.
-/// - `instance_num=0` or empty delimiter returns `#VALUE!`.
-/// - If requested delimiter occurrence is not found, returns `#N/A`.
+/// - `instance_num=0` returns `#VALUE!`.
+/// - Set `match_end` to 1 to count the edge of the text as a delimiter.
+/// - If the occurrence is missing, returns `if_not_found` or `#N/A` when omitted.
 ///
 /// # Examples
 ///
@@ -351,20 +398,20 @@ pub struct TextBeforeFn;
 ///   - SEARCH
 /// faq:
 ///   - q: "What happens when the delimiter is missing?"
-///     a: "TEXTBEFORE returns #N/A when the requested delimiter occurrence is not found."
+///     a: "TEXTBEFORE returns the supplied if_not_found value or #N/A when it is omitted."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: TEXTBEFORE
 /// Type: TextBeforeFn
 /// Min args: 2
-/// Max args: 3
+/// Max args: 6
 /// Variadic: false
-/// Signature: TEXTBEFORE(arg1: any@scalar, arg2: any@scalar, arg3?: number@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}
-/// Caps: PURE
+/// Signature: TEXTBEFORE(arg1: any@scalar, arg2: any@scalar, arg3?: any@scalar, arg4?: any@scalar, arg5?: any@scalar, arg6?: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg5{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg6{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE, SHORT_CIRCUIT
 /// [formualizer-docgen:schema:end]
 impl Function for TextBeforeFn {
-    func_caps!(PURE);
+    func_caps!(PURE, SHORT_CIRCUIT);
     fn name(&self) -> &'static str {
         "TEXTBEFORE"
     }
@@ -372,8 +419,8 @@ impl Function for TextBeforeFn {
         2
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_textbefore);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_text_delimiter);
         &SCHEMA
     }
     fn eval<'a, 'b, 'c>(
@@ -381,69 +428,7 @@ impl Function for TextBeforeFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let v1 = scalar_text_value(&args[0])?;
-        let text = match v1 {
-            LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
-        };
-
-        let v2 = scalar_text_value(&args[1])?;
-        let delimiter = match v2 {
-            LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
-        };
-
-        let instance = if args.len() >= 3 {
-            match scalar_like_value(&args[2])? {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?.trunc() as i32,
-            }
-        } else {
-            1
-        };
-
-        if delimiter.is_empty() {
-            return Ok(CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        if instance == 0 {
-            return Ok(CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let result = if instance > 0 {
-            // Find nth occurrence from start
-            let mut pos = 0;
-            let mut found_count = 0;
-            for (idx, _) in text.match_indices(&delimiter) {
-                found_count += 1;
-                if found_count == instance {
-                    pos = idx;
-                    break;
-                }
-            }
-            if found_count < instance {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
-                    ExcelErrorKind::Na,
-                ))));
-            }
-            text[..pos].to_string()
-        } else {
-            // Find nth occurrence from end
-            let matches: Vec<_> = text.match_indices(&delimiter).collect();
-            let idx = matches.len() as i32 + instance; // instance is negative
-            if idx < 0 || idx as usize >= matches.len() {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
-                    ExcelErrorKind::Na,
-                ))));
-            }
-            text[..matches[idx as usize].0].to_string()
-        };
-
-        Ok(CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_text_delimiter(args, true)
     }
 }
 
@@ -456,10 +441,11 @@ pub struct TextAfterFn;
 /// Returns text that appears after a delimiter.
 ///
 /// # Remarks
-/// - Delimiter matching is case-sensitive.
+/// - Delimiter matching is case-sensitive by default. Set `match_mode` to 1 to ignore case.
 /// - `instance_num` defaults to `1`; negative instances search from the end.
-/// - `instance_num=0` or empty delimiter returns `#VALUE!`.
-/// - If requested delimiter occurrence is not found, returns `#N/A`.
+/// - `instance_num=0` returns `#VALUE!`.
+/// - Set `match_end` to 1 to count the edge of the text as a delimiter.
+/// - If the occurrence is missing, returns `if_not_found` or `#N/A` when omitted.
 ///
 /// # Examples
 ///
@@ -482,20 +468,20 @@ pub struct TextAfterFn;
 ///   - SEARCH
 /// faq:
 ///   - q: "Is matching case-sensitive?"
-///     a: "Yes. TEXTAFTER performs case-sensitive delimiter matching in this implementation."
+///     a: "Yes by default. Set match_mode to 1 for case-insensitive matching."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: TEXTAFTER
 /// Type: TextAfterFn
 /// Min args: 2
-/// Max args: 3
+/// Max args: 6
 /// Variadic: false
-/// Signature: TEXTAFTER(arg1: any@scalar, arg2: any@scalar, arg3?: number@scalar)
-/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}
-/// Caps: PURE
+/// Signature: TEXTAFTER(arg1: any@scalar, arg2: any@scalar, arg3?: any@scalar, arg4?: any@scalar, arg5?: any@scalar, arg6?: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg3{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg5{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg6{kinds=any,required=false,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE, SHORT_CIRCUIT
 /// [formualizer-docgen:schema:end]
 impl Function for TextAfterFn {
-    func_caps!(PURE);
+    func_caps!(PURE, SHORT_CIRCUIT);
     fn name(&self) -> &'static str {
         "TEXTAFTER"
     }
@@ -503,8 +489,8 @@ impl Function for TextAfterFn {
         2
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_textbefore);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_text_delimiter);
         &SCHEMA
     }
     fn eval<'a, 'b, 'c>(
@@ -512,70 +498,7 @@ impl Function for TextAfterFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let v1 = scalar_text_value(&args[0])?;
-        let text = match v1 {
-            LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
-        };
-
-        let v2 = scalar_text_value(&args[1])?;
-        let delimiter = match v2 {
-            LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_text(&other),
-        };
-
-        let instance = if args.len() >= 3 {
-            match scalar_like_value(&args[2])? {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?.trunc() as i32,
-            }
-        } else {
-            1
-        };
-
-        if delimiter.is_empty() {
-            return Ok(CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        if instance == 0 {
-            return Ok(CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let result = if instance > 0 {
-            // Find nth occurrence from start
-            let mut end_pos = 0;
-            let mut found_count = 0;
-            for (idx, matched) in text.match_indices(&delimiter) {
-                found_count += 1;
-                if found_count == instance {
-                    end_pos = idx + matched.len();
-                    break;
-                }
-            }
-            if found_count < instance {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
-                    ExcelErrorKind::Na,
-                ))));
-            }
-            text[end_pos..].to_string()
-        } else {
-            // Find nth occurrence from end
-            let matches: Vec<_> = text.match_indices(&delimiter).collect();
-            let idx = matches.len() as i32 + instance;
-            if idx < 0 || idx as usize >= matches.len() {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
-                    ExcelErrorKind::Na,
-                ))));
-            }
-            let (pos, matched) = matches[idx as usize];
-            text[pos + matched.len()..].to_string()
-        };
-
-        Ok(CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_text_delimiter(args, false)
     }
 }
 
@@ -649,10 +572,10 @@ pub struct DollarFn;
 /// Variadic: false
 /// Signature: DOLLAR(arg1: number@scalar, arg2?: number@scalar)
 /// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for DollarFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "DOLLAR"
     }
@@ -660,8 +583,8 @@ impl Function for DollarFn {
         1
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_dollar);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_dollar);
         &SCHEMA
     }
     fn eval<'a, 'b, 'c>(
@@ -683,6 +606,13 @@ impl Function for DollarFn {
         } else {
             2
         };
+        // Excel accepts at most 127 decimals; beyond that it returns #VALUE!.
+        // This also keeps the `format!` precision below its u16 limit.
+        if !(-MAX_FORMAT_DECIMALS..=MAX_FORMAT_DECIMALS).contains(&decimals) {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+                ExcelErrorKind::Value,
+            ))));
+        }
 
         // Round to specified decimals
         let factor = 10f64.powi(decimals);
@@ -815,10 +745,10 @@ pub struct FixedFn;
 /// Variadic: false
 /// Signature: FIXED(arg1: number@scalar, arg2?: number@scalar, arg3?: logical@scalar)
 /// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=false,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=true}; arg3{kinds=logical,required=false,shape=scalar,by_ref=false,coercion=Logical,max=None,repeating=None,default=true}
-/// Caps: PURE
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for FixedFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "FIXED"
     }
@@ -826,8 +756,8 @@ impl Function for FixedFn {
         1
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(arg_fixed);
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(arg_fixed);
         &SCHEMA
     }
     fn eval<'a, 'b, 'c>(
@@ -849,6 +779,13 @@ impl Function for FixedFn {
         } else {
             2
         };
+        // Excel accepts at most 127 decimals; beyond that it returns #VALUE!.
+        // This also keeps the `format!` precision below its u16 limit.
+        if !(-MAX_FORMAT_DECIMALS..=MAX_FORMAT_DECIMALS).contains(&decimals) {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+                ExcelErrorKind::Value,
+            ))));
+        }
 
         let no_commas = if args.len() >= 3 {
             match scalar_like_value(&args[2])? {

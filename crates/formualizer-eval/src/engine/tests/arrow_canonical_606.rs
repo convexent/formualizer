@@ -39,7 +39,7 @@ fn numeric_normalization_int_to_number_on_storage_and_read() {
 }
 
 #[test]
-fn temporal_tags_preserved_across_computed_overlay_compaction() {
+fn temporal_formats_preserved_across_numeric_computed_overlay_compaction() {
     let mut cfg = arrow_eval_config();
     // Force compaction on the first mirrored computed-overlay entry.
     cfg.max_overlay_memory_bytes = Some(0);
@@ -78,7 +78,7 @@ fn temporal_tags_preserved_across_computed_overlay_compaction() {
             cols[0].value(0)
         })
         .collect();
-    assert_eq!(tags_dt, vec![crate::arrow_store::TypeTag::DateTime as u8]);
+    assert_eq!(tags_dt, vec![crate::arrow_store::TypeTag::Number as u8]);
 
     let tags_dur: Vec<u8> = rv_dur
         .type_tags_slices()
@@ -87,7 +87,17 @@ fn temporal_tags_preserved_across_computed_overlay_compaction() {
             cols[0].value(0)
         })
         .collect();
-    assert_eq!(tags_dur, vec![crate::arrow_store::TypeTag::Duration as u8]);
+    assert_eq!(tags_dur, vec![crate::arrow_store::TypeTag::Number as u8]);
+
+    // Formulas store numeric serials; the format channel preserves native egress.
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        engine.get_cell_value("Sheet1", 1, 2)
+    );
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 2, 1),
+        engine.get_cell_value("Sheet1", 2, 2)
+    );
 
     // Numeric serial remains in numeric lane.
     // Compute the expected serial from canonical reads of the source cells to avoid
@@ -218,4 +228,147 @@ fn empty_semantics_spill_children_are_none_after_retraction_canonical_mode() {
     assert_eq!(engine.get_cell_value("Sheet1", 1, 2), None);
     assert_eq!(engine.get_cell_value("Sheet1", 2, 1), None);
     assert_eq!(engine.get_cell_value("Sheet1", 2, 2), None);
+}
+
+#[test]
+fn cleared_base_arrow_blocker_not_resurrected_by_remove_sheet() {
+    let cfg = arrow_eval_config();
+    let mut engine = Engine::new(TestWorkbook::default(), cfg);
+
+    // Bulk-ingest 100 rows so clearing a single cell leaves an Empty tombstone in
+    // `ch.overlay` without hitting the heuristic compaction threshold (> len/50).
+    {
+        let mut ab = engine.begin_bulk_ingest_arrow();
+        ab.add_sheet("S", 1, 100);
+        ab.add_sheet("Other", 1, 1);
+        for row in 0..100 {
+            let v = if row == 1 {
+                LiteralValue::Number(999.0)
+            } else {
+                LiteralValue::Empty
+            };
+            ab.append_row("S", &[v]).unwrap();
+        }
+        ab.append_row("Other", &[LiteralValue::Empty]).unwrap();
+        let _ = ab.finish().unwrap();
+    }
+
+    engine
+        .set_cell_formula("S", 1, 1, parse("=SEQUENCE(3)").unwrap())
+        .unwrap();
+    // Base Arrow A2=999 blocks A1=SEQUENCE(3).
+    let _ = engine.evaluate_all();
+    assert_eq!(
+        engine.get_cell_value("S", 2, 1),
+        Some(LiteralValue::Number(999.0))
+    );
+
+    // Clear A2 and evaluate: spill succeeds with [1, 2, 3].
+    engine
+        .set_cell_value("S", 2, 1, LiteralValue::Empty)
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("S", 1, 1),
+        Some(LiteralValue::Number(1.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("S", 2, 1),
+        Some(LiteralValue::Number(2.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("S", 3, 1),
+        Some(LiteralValue::Number(3.0))
+    );
+
+    // Removing an unrelated sheet clears all computed overlays; deleted base Arrow
+    // blocker `999` must NOT resurrect and re-block A1 with `#SPILL!`.
+    let other_id = engine.sheet_id("Other").unwrap();
+    engine.remove_sheet(other_id).unwrap();
+    assert!(matches!(
+        engine.get_cell_value("S", 2, 1),
+        None | Some(LiteralValue::Empty)
+    ));
+
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("S", 1, 1),
+        Some(LiteralValue::Number(1.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("S", 2, 1),
+        Some(LiteralValue::Number(2.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("S", 3, 1),
+        Some(LiteralValue::Number(3.0))
+    );
+}
+
+#[test]
+fn cleared_base_arrow_blocker_not_resurrected_by_shrink_and_insert_rows() {
+    let cfg = arrow_eval_config();
+    let mut engine = Engine::new(TestWorkbook::default(), cfg);
+
+    // Bulk-ingest 100 rows with A2=999 in base Arrow.
+    {
+        let mut ab = engine.begin_bulk_ingest_arrow();
+        ab.add_sheet("S", 1, 100);
+        for row in 0..100 {
+            let v = if row == 1 {
+                LiteralValue::Number(999.0)
+            } else {
+                LiteralValue::Empty
+            };
+            ab.append_row("S", &[v]).unwrap();
+        }
+        let _ = ab.finish().unwrap();
+    }
+
+    engine
+        .set_cell_formula("S", 1, 1, parse("=SEQUENCE(3)").unwrap())
+        .unwrap();
+    engine
+        .set_cell_value("S", 2, 1, LiteralValue::Empty)
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("S", 2, 1),
+        Some(LiteralValue::Number(2.0))
+    );
+
+    // Shrink A1 to SEQUENCE(1), then insert a row before row 1 (clearing computed overlays).
+    engine
+        .set_cell_formula("S", 1, 1, parse("=SEQUENCE(1)").unwrap())
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert!(matches!(
+        engine.get_cell_value("S", 2, 1),
+        None | Some(LiteralValue::Empty)
+    ));
+
+    engine.insert_rows("S", 1, 1).unwrap();
+    // Former A2 shifted to A3 must remain empty, not resurrect base Arrow 999.
+    assert!(matches!(
+        engine.get_cell_value("S", 3, 1),
+        None | Some(LiteralValue::Empty)
+    ));
+
+    // Re-expanding shifted anchor A2 to SEQUENCE(3) must succeed cleanly.
+    engine
+        .set_cell_formula("S", 2, 1, parse("=SEQUENCE(3)").unwrap())
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("S", 2, 1),
+        Some(LiteralValue::Number(1.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("S", 3, 1),
+        Some(LiteralValue::Number(2.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("S", 4, 1),
+        Some(LiteralValue::Number(3.0))
+    );
 }

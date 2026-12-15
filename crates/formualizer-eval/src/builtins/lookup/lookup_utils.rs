@@ -1,9 +1,103 @@
 //! Shared helpers for lookup-family functions (MATCH, VLOOKUP, HLOOKUP, XLOOKUP)
 //! Provides unified coercion, comparison and approximate-mode selection logic.
 
+use crate::builtins::utils::{GENERATED_ARRAY_MAX_COLS, GENERATED_ARRAY_MAX_ROWS};
 use crate::engine::{DateSystem, range_view::RangeView};
 use arrow_array::Array;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
+use formualizer_parse::parser::ReferenceType;
+
+/// The `(rows, cols)` a cell or range reference declares: an open row bound
+/// reaches row 1 or row 1,048,576, an open column bound column 1 or column
+/// 16,384. A view is trimmed to the used region along an open axis, so this
+/// is the extent of the reference, not of its data. Any other reference (a
+/// defined name, a table) has none.
+pub(crate) fn reference_extent(reference: &ReferenceType) -> Option<(usize, usize)> {
+    let span = |start: Option<u32>, end: Option<u32>, limit: i64| -> usize {
+        let start = i64::from(start.unwrap_or(1));
+        let end = end.map_or(limit, i64::from);
+        (end - start + 1).max(0) as usize
+    };
+    match reference {
+        ReferenceType::Cell { .. } => Some((1, 1)),
+        ReferenceType::Range {
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+            ..
+        } => Some((
+            span(*start_row, *end_row, GENERATED_ARRAY_MAX_ROWS),
+            span(*start_col, *end_col, GENERATED_ARRAY_MAX_COLS),
+        )),
+        _ => None,
+    }
+}
+
+/// The work one lookup into `table` is charged (see
+/// [`lift_lookup_values`]): the cells of the table it reads. An argument
+/// that is not a range costs one unit.
+pub(crate) fn lookup_cost(table: &crate::traits::ArgumentHandle<'_, '_>) -> u64 {
+    table.range_view().map_or(1, |view| {
+        let (rows, cols) = view.dims();
+        (rows as u64).saturating_mul(cols as u64).max(1)
+    })
+}
+
+/// A lookup whose lookup value is an array (or a multi-cell range): one
+/// lookup per element, as in Excel, giving an array of the same shape. An
+/// element whose own lookup returns several cells contributes its first
+/// cell. A single lookup value never comes here, so the scalar path (and
+/// the family memo that reuses its results) is unchanged.
+///
+/// `lookup_cost` is the work one element's lookup is charged against the
+/// request's `max_work_units` (see [`lookup_cost`]).
+pub(crate) fn lift_lookup_values<'b>(
+    ctx: &dyn crate::traits::FunctionContext<'b>,
+    needles: Vec<Vec<LiteralValue>>,
+    lookup_cost: u64,
+    mut one: impl FnMut(LiteralValue) -> Result<crate::traits::CalcValue<'b>, ExcelError>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let (rows, cols) = (needles.len(), needles.first().map_or(0, |r| r.len()));
+    if let Some(error) = crate::engine::resource_ledger::materialized_cells_exceed(
+        rows,
+        cols,
+        ctx.materialized_array_cells(),
+    ) {
+        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+    }
+    // One lookup per element is `elements x table` work in a single call:
+    // stop between elements on cancellation, the deadline or the work budget.
+    let token = ctx.cancellation_token();
+    // The cell budget does not bound text: each element repeats whatever text
+    // its lookup returns (`XLOOKUP(SEQUENCE(n)^0,1,REPT("x",32767))`).
+    let mut text =
+        crate::engine::resource_ledger::ArrayTextMeter::new(ctx.materialized_array_text_bytes());
+    let mut out = Vec::with_capacity(rows);
+    for row in needles {
+        let mut out_row = Vec::with_capacity(row.len());
+        for needle in row {
+            crate::engine::cancel::checkpoint(token.as_ref(), lookup_cost)?;
+            let element = match one(needle) {
+                Ok(value) => match value.into_literal() {
+                    LiteralValue::Array(found) => found
+                        .into_iter()
+                        .next()
+                        .and_then(|r| r.into_iter().next())
+                        .unwrap_or(LiteralValue::Empty),
+                    other => other,
+                },
+                Err(e) => LiteralValue::Error(e),
+            };
+            if let Err(error) = text.charge(&element) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+            }
+            out_row.push(element);
+        }
+        out.push(out_row);
+    }
+    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(out)))
+}
 
 /// Coerce a value to f64 with Excel-like rules for numeric comparisons:
 /// - Number / Int: numeric
@@ -33,6 +127,310 @@ pub fn text_equal_ci(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Fast bit-exact IEEE-754 numeric comparison for lookup functions (`-0.0 == +0.0`,
+/// `NaN` ordered last to match legacy behavior).
+#[inline]
+pub(crate) fn cmp_f64_lookup(x: f64, y: f64) -> i32 {
+    if x == y {
+        0
+    } else if x < y {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Fast `str::parse::<f64>()` with a 1-byte prefix filter to skip non-numeric strings.
+#[inline]
+pub(crate) fn try_parse_f64_fast(s: &str) -> Option<f64> {
+    let b = *s.as_bytes().first()?;
+    if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'i' | b'I' | b'n' | b'N') {
+        s.parse::<f64>().ok()
+    } else {
+        None
+    }
+}
+
+/// Lowercase `s` into a boxed string, taking an ASCII fast path when possible.
+#[inline]
+pub(crate) fn fold_text_boxed(s: &str) -> Box<str> {
+    if s.is_ascii() {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Box::from(s)
+        } else {
+            s.to_ascii_lowercase().into_boxed_str()
+        }
+    } else {
+        s.to_lowercase().into_boxed_str()
+    }
+}
+
+/// Lowercase `src` into a reusable UTF-8 byte buffer without per-call heap allocations.
+#[inline]
+pub(crate) fn fold_into_bytes(src: &str, dst: &mut Vec<u8>) {
+    dst.clear();
+    if src.is_ascii() {
+        dst.extend(src.bytes().map(|b| b.to_ascii_lowercase()));
+    } else {
+        for ch in src.chars() {
+            let mut utf8 = [0u8; 4];
+            for lc in ch.to_lowercase() {
+                dst.extend_from_slice(lc.encode_utf8(&mut utf8).as_bytes());
+            }
+        }
+    }
+}
+
+/// Binary search over a sorted numeric slice for approximate `MATCH`/`VLOOKUP`/`HLOOKUP`.
+///
+/// - `mode == 1` (ascending): largest value `<= needle` (last index among ties).
+/// - `mode == -1` (descending): smallest value `>= needle` (first index of an exact-match
+///   run if present, else last index `> needle`).
+#[inline]
+pub(crate) fn binary_search_f64_slice(values: &[f64], needle: f64, mode: i32) -> Option<usize> {
+    if values.is_empty() {
+        return None;
+    }
+    if mode == 1 {
+        let mut lo = 0usize;
+        let mut hi = values.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if cmp_f64_lookup(values[mid], needle) > 0 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if lo == 0 { None } else { Some(lo - 1) }
+    } else if mode == -1 {
+        let mut lo = 0usize;
+        let mut hi = values.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if cmp_f64_lookup(values[mid], needle) > 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < values.len() && cmp_f64_lookup(values[lo], needle) == 0 {
+            Some(lo)
+        } else if lo > 0 {
+            Some(lo - 1)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Binary search over a sorted, pre-lowercased text slice for approximate lookups.
+#[inline]
+pub(crate) fn binary_search_text_slice(
+    folded: &[Box<str>],
+    needle_folded: &str,
+    mode: i32,
+) -> Option<usize> {
+    if folded.is_empty() {
+        return None;
+    }
+    if mode == 1 {
+        let mut lo = 0usize;
+        let mut hi = folded.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if folded[mid].as_ref() > needle_folded {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if lo == 0 { None } else { Some(lo - 1) }
+    } else if mode == -1 {
+        let mut lo = 0usize;
+        let mut hi = folded.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if folded[mid].as_ref() > needle_folded {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < folded.len() && folded[lo].as_ref() == needle_folded {
+            Some(lo)
+        } else if lo > 0 {
+            Some(lo - 1)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Single-pass, zero-materialization approximate lookup over a 1D `RangeView` axis.
+///
+/// Validates sortedness (returning `Ok(None)` immediately on an unsorted pair, matching
+/// the #283/#399 guard) and computes the approximate match in one streaming pass over
+/// Arrow chunks without allocating a `Vec<LiteralValue>`.
+pub(crate) fn approximate_search_in_view(
+    view: &RangeView<'_>,
+    axis: crate::engine::lookup_index_cache::LookupAxis,
+    needle: &LiteralValue,
+    mode: i32,
+    date_system: DateSystem,
+) -> Result<Option<usize>, ExcelError> {
+    use std::ops::ControlFlow;
+
+    if mode != 1 && mode != -1 {
+        return Ok(None);
+    }
+
+    match needle {
+        LiteralValue::Number(_)
+        | LiteralValue::Int(_)
+        | LiteralValue::Boolean(_)
+        | LiteralValue::Empty
+        | LiteralValue::Date(_)
+        | LiteralValue::DateTime(_)
+        | LiteralValue::Time(_) => {
+            let Some(nn) = value_to_f64_lenient(needle, date_system) else {
+                return Ok(None);
+            };
+            let mut prev: Option<f64> = None;
+            let mut best: Option<usize> = None;
+            let mut found_exact_desc = false;
+            let mut unsorted = false;
+
+            view.visit_axis_approx_numeric(axis, &mut |idx, val| {
+                if let Some(p) = prev {
+                    let c = cmp_f64_lookup(p, val);
+                    if (mode == 1 && c > 0) || (mode == -1 && c < 0) {
+                        unsorted = true;
+                        return ControlFlow::Break(());
+                    }
+                }
+                prev = Some(val);
+                if mode == 1 {
+                    if cmp_f64_lookup(val, nn) <= 0 {
+                        best = Some(idx);
+                    }
+                } else if !found_exact_desc {
+                    let c = cmp_f64_lookup(val, nn);
+                    if c == 0 {
+                        best = Some(idx);
+                        found_exact_desc = true;
+                    } else if c > 0 {
+                        best = Some(idx);
+                    }
+                }
+                ControlFlow::Continue(())
+            })?;
+
+            if unsorted { Ok(None) } else { Ok(best) }
+        }
+        LiteralValue::Text(s) => {
+            if try_parse_f64_fast(s).is_none() {
+                // Non-numeric text needle: only text cells are comparable.
+                let mut needle_folded = Vec::with_capacity(s.len());
+                fold_into_bytes(s, &mut needle_folded);
+                let mut prev_folded: Vec<u8> = Vec::new();
+                let mut curr_folded: Vec<u8> = Vec::new();
+                let mut has_prev = false;
+                let mut prev_num: Option<f64> = None;
+                let mut best: Option<usize> = None;
+                let mut found_exact_desc = false;
+                let mut unsorted = false;
+
+                view.visit_axis_approx_text(axis, &mut |idx, text| {
+                    fold_into_bytes(text, &mut curr_folded);
+                    let curr_num = try_parse_f64_fast(text);
+                    if has_prev {
+                        let c = match (prev_num, curr_num) {
+                            (Some(x), Some(y)) => cmp_f64_lookup(x, y),
+                            _ => match prev_folded.cmp(&curr_folded) {
+                                std::cmp::Ordering::Less => -1,
+                                std::cmp::Ordering::Equal => 0,
+                                std::cmp::Ordering::Greater => 1,
+                            },
+                        };
+                        if (mode == 1 && c > 0) || (mode == -1 && c < 0) {
+                            unsorted = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    if mode == 1 {
+                        if curr_folded.as_slice() <= needle_folded.as_slice() {
+                            best = Some(idx);
+                        }
+                    } else if !found_exact_desc {
+                        match curr_folded.as_slice().cmp(needle_folded.as_slice()) {
+                            std::cmp::Ordering::Equal => {
+                                best = Some(idx);
+                                found_exact_desc = true;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                best = Some(idx);
+                            }
+                            std::cmp::Ordering::Less => {}
+                        }
+                    }
+                    std::mem::swap(&mut prev_folded, &mut curr_folded);
+                    prev_num = curr_num;
+                    has_prev = true;
+                    ControlFlow::Continue(())
+                })?;
+
+                if unsorted { Ok(None) } else { Ok(best) }
+            } else {
+                // Rare numeric-text needle (e.g. "42"): compares numerically against
+                // numeric-lenient cells and lexicographically against non-numeric text.
+                // Stream directly without materializing a column Vec.
+                let mut prev: Option<LiteralValue> = None;
+                let mut best: Option<usize> = None;
+                let mut found_exact_desc = false;
+                let mut unsorted = false;
+
+                view.visit_axis_values(axis, &mut |idx, val| {
+                    if !is_searchable_for_approximate(&val, needle, date_system) {
+                        return ControlFlow::Continue(());
+                    }
+                    if let Some(p) = prev.as_ref() {
+                        let ok = cmp_for_lookup(p, &val, date_system)
+                            .is_some_and(|c| if mode == 1 { c <= 0 } else { c >= 0 });
+                        if !ok {
+                            unsorted = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    if let Some(c) = cmp_for_lookup(&val, needle, date_system) {
+                        if mode == 1 {
+                            if c <= 0 {
+                                best = Some(idx);
+                            }
+                        } else if !found_exact_desc {
+                            if c == 0 {
+                                best = Some(idx);
+                                found_exact_desc = true;
+                            } else if c > 0 {
+                                best = Some(idx);
+                            }
+                        }
+                    }
+                    prev = Some(val);
+                    ControlFlow::Continue(())
+                })?;
+
+                if unsorted { Ok(None) } else { Ok(best) }
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Compare two values for ordering using lenient numeric coercion first, fallback to case-insensitive text.
 /// Returns Some(ordering) where ordering <0, 0, >0 similar to cmp, or None if incomparable.
 pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSystem) -> Option<i32> {
@@ -40,16 +438,11 @@ pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSyste
         value_to_f64_lenient(a, date_system),
         value_to_f64_lenient(b, date_system),
     ) {
-        if (x - y).abs() < 1e-12 {
-            return Some(0);
-        }
-        return Some(if x < y { -1 } else { 1 });
+        return Some(cmp_f64_lookup(x, y));
     }
     match (a, b) {
         (LiteralValue::Text(x), LiteralValue::Text(y)) => {
-            let xl = x.to_lowercase();
-            let yl = y.to_lowercase();
-            Some(match xl.cmp(&yl) {
+            Some(match crate::text_collation::compare(x, y) {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -61,6 +454,84 @@ pub fn cmp_for_lookup(a: &LiteralValue, b: &LiteralValue, date_system: DateSyste
             Some(xv.cmp(&yv) as i32)
         }
         _ => None,
+    }
+}
+
+/// Precomputed key for SORT / SORTBY ordering.
+///
+/// Excel's sort order is a total order over value classes: numbers (including
+/// dates and times, by serial) < text (case-insensitive) < FALSE < TRUE <
+/// errors, with blanks last in both directions. Keys are built once per sorted
+/// element, so a comparison never allocates: text is folded with the same
+/// collation the lookup comparison uses.
+///
+/// Ties: two keys are equal when they are in the same class and have the same
+/// number (`-0` equals `0`), the same folded text or the same boolean; all
+/// errors are equal to each other. Callers sort stably, so tied elements keep
+/// their input order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SortKey {
+    Number(f64),
+    Text(crate::text_collation::TextSortKey),
+    Boolean(bool),
+    Error,
+    Blank,
+}
+
+impl SortKey {
+    pub(crate) fn new(v: &LiteralValue, date_system: DateSystem) -> Self {
+        let number = match v {
+            LiteralValue::Number(n) => Some(*n),
+            LiteralValue::Int(i) => Some(*i as f64),
+            LiteralValue::Date(_)
+            | LiteralValue::DateTime(_)
+            | LiteralValue::Time(_)
+            | LiteralValue::Duration(_) => v.as_serial_number_for(date_system),
+            LiteralValue::Text(s) => {
+                return SortKey::Text(crate::text_collation::TextSortKey::new(s));
+            }
+            LiteralValue::Boolean(b) => return SortKey::Boolean(*b),
+            LiteralValue::Empty => return SortKey::Blank,
+            LiteralValue::Error(_) | LiteralValue::Array(_) | LiteralValue::Pending => None,
+        };
+        match number {
+            // `+ 0.0` turns -0 into +0, so `total_cmp` treats them as equal.
+            Some(n) => SortKey::Number(n + 0.0),
+            None => SortKey::Error,
+        }
+    }
+
+    fn class(&self) -> u8 {
+        match self {
+            SortKey::Number(_) => 0,
+            SortKey::Text(_) => 1,
+            SortKey::Boolean(_) => 2,
+            SortKey::Error => 3,
+            SortKey::Blank => 4,
+        }
+    }
+
+    /// Ascending order of two keys (blanks last).
+    fn cmp_ascending(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (SortKey::Number(a), SortKey::Number(b)) => a.total_cmp(b),
+            (SortKey::Text(a), SortKey::Text(b)) => a.cmp(b),
+            (SortKey::Boolean(a), SortKey::Boolean(b)) => a.cmp(b),
+            _ => self.class().cmp(&other.class()),
+        }
+    }
+
+    /// Order for a sort in the given direction. Descending reverses the
+    /// ascending order, except that blanks stay last, as in Excel.
+    pub(crate) fn cmp_directed(&self, other: &Self, ascending: bool) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (SortKey::Blank, SortKey::Blank) => Ordering::Equal,
+            (SortKey::Blank, _) => Ordering::Greater,
+            (_, SortKey::Blank) => Ordering::Less,
+            _ if ascending => self.cmp_ascending(other),
+            _ => other.cmp_ascending(self),
+        }
     }
 }
 
@@ -121,6 +592,13 @@ impl<'a> PreparedLookupMatcher<'a> {
         if matches!(self.needle, LiteralValue::Empty) || is_numeric_exact_value(self.needle) {
             return is_numeric_exact_value(candidate)
                 && cmp_for_lookup(self.needle, candidate, self.date_system) == Some(0);
+        }
+        // A logical value finds only a logical value: TRUE is not the number
+        // 1 or the text "1". The lookup index keys logical values on their
+        // own, so the lenient comparison below made a scan and an indexed
+        // lookup of the same column disagree.
+        if let LiteralValue::Boolean(needle) = self.needle {
+            return matches!(candidate, LiteralValue::Boolean(found) if found == needle);
         }
         match (&self.text, candidate) {
             (
@@ -520,7 +998,7 @@ fn find_exact_number_in_view(
             if !cols.is_empty() {
                 let arr = &cols[0];
                 for i in 0..arr.len() {
-                    if !arr.is_null(i) && (arr.value(i) - n).abs() < 1e-12 {
+                    if !arr.is_null(i) && arr.value(i) == n {
                         return Ok(Some(row_start + i));
                     }
                 }
@@ -531,7 +1009,7 @@ fn find_exact_number_in_view(
         for res in view.numbers_slices() {
             let (_row_start, _row_len, cols) = res?;
             for (c, arr) in cols.iter().enumerate() {
-                if !arr.is_null(0) && (arr.value(0) - n).abs() < 1e-12 {
+                if !arr.is_null(0) && arr.value(0) == n {
                     return Ok(Some(c));
                 }
             }
@@ -1177,5 +1655,644 @@ mod tests {
             opt_wildcard,
             raw_wildcard.as_secs_f64() / opt_wildcard.as_secs_f64()
         );
+    }
+}
+
+#[cfg(test)]
+mod sort_key_tests {
+    use super::*;
+
+    /// The comparator SORT and SORTBY used before `SortKey`.
+    fn old_cmp(a: &LiteralValue, b: &LiteralValue, ascending: bool) -> std::cmp::Ordering {
+        let cmp = cmp_for_lookup(a, b, DateSystem::Excel1900).unwrap_or(0);
+        if ascending { cmp.cmp(&0) } else { 0.cmp(&cmp) }
+    }
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// One random single-class array: the old comparator is a consistent
+    /// order on it and agrees with Excel's order (no near-ties, no numeric
+    /// text, no cross-class pairs).
+    fn random_array(rng: &mut XorShift) -> Vec<LiteralValue> {
+        let len = rng.below(101) as usize;
+        let class = rng.below(3);
+        (0..len)
+            .map(|_| match class {
+                0 => {
+                    // A grid of values (spacing >= 0.25) with duplicates, both
+                    // zero signs and Int/Number mixes of the same value.
+                    let v = (rng.below(41) as f64 - 20.0) * 0.25;
+                    match rng.below(4) {
+                        0 if v.fract() == 0.0 => LiteralValue::Int(v as i64),
+                        1 if v == 0.0 => LiteralValue::Number(-0.0),
+                        2 => LiteralValue::Number(v * 1e6),
+                        _ => LiteralValue::Number(v),
+                    }
+                }
+                1 => {
+                    // Letters that never parse as a number ("nan", "inf").
+                    const LETTERS: &[u8] = b"abcdxyzABCDXYZ";
+                    let n = 1 + rng.below(3) as usize;
+                    let s: String = (0..n)
+                        .map(|_| LETTERS[rng.below(LETTERS.len() as u64) as usize] as char)
+                        .collect();
+                    LiteralValue::Text(s)
+                }
+                _ => LiteralValue::Boolean(rng.below(2) == 1),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sort_key_matches_old_comparator_where_it_agreed_with_excel() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let mut compared = 0usize;
+        let mut long = 0usize;
+        for _ in 0..20_000 {
+            let values = random_array(&mut rng);
+            for ascending in [true, false] {
+                let mut old: Vec<usize> = (0..values.len()).collect();
+                old.sort_by(|&a, &b| old_cmp(&values[a], &values[b], ascending));
+                let keys: Vec<SortKey> = values
+                    .iter()
+                    .map(|v| SortKey::new(v, DateSystem::Excel1900))
+                    .collect();
+                let mut new: Vec<usize> = (0..values.len()).collect();
+                new.sort_by(|&a, &b| keys[a].cmp_directed(&keys[b], ascending));
+                assert_eq!(old, new, "{values:?} ascending={ascending}");
+                compared += 1;
+                if values.len() >= 20 {
+                    long += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 40_000);
+        assert!(long > 30_000, "{long}");
+    }
+
+    #[test]
+    fn sort_key_is_excel_order() {
+        let ds = DateSystem::Excel1900;
+        let ordered = [
+            LiteralValue::Number(-1.0),
+            LiteralValue::Int(2),
+            LiteralValue::Text("10".into()),
+            LiteralValue::Text("a".into()),
+            LiteralValue::Text("B".into()),
+            LiteralValue::Boolean(false),
+            LiteralValue::Boolean(true),
+            LiteralValue::Error(ExcelError::new_na()),
+            LiteralValue::Empty,
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                let (ka, kb) = (SortKey::new(a, ds), SortKey::new(b, ds));
+                assert_eq!(ka.cmp_directed(&kb, true), i.cmp(&j), "{a:?} {b:?}");
+                let desc = if i == ordered.len() - 1 || j == ordered.len() - 1 {
+                    i.cmp(&j)
+                } else {
+                    j.cmp(&i)
+                };
+                assert_eq!(ka.cmp_directed(&kb, false), desc, "{a:?} {b:?}");
+            }
+        }
+        let ties = [
+            (LiteralValue::Number(0.0), LiteralValue::Number(-0.0)),
+            (LiteralValue::Int(3), LiteralValue::Number(3.0)),
+            (
+                LiteralValue::Text("Ab".into()),
+                LiteralValue::Text("aB".into()),
+            ),
+            (
+                LiteralValue::Error(ExcelError::new_na()),
+                LiteralValue::Error(ExcelError::new_num()),
+            ),
+        ];
+        for (a, b) in ties {
+            let (ka, kb) = (SortKey::new(&a, ds), SortKey::new(&b, ds));
+            assert_eq!(ka.cmp_directed(&kb, true), std::cmp::Ordering::Equal);
+            assert_eq!(ka.cmp_directed(&kb, false), std::cmp::Ordering::Equal);
+        }
+    }
+}
+
+/* ───────────── Excel's approximate-match search (LOOKUP) ───────────── */
+
+/// A value as Excel's approximate-match search compares it. Only keys of the
+/// same kind compare, and exactly: a number never matches numeric text, a
+/// boolean or a blank cell, and text is never parsed as a number.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LookupKey {
+    /// A number, date, time or duration, as its serial number.
+    Number(f64),
+    /// Text in the invariant Excel collation.
+    Text(crate::text_collation::TextSortKey),
+    /// A boolean, `FALSE < TRUE`.
+    Boolean(bool),
+}
+
+impl LookupKey {
+    const KINDS: usize = 3;
+
+    /// The key of a lookup value: a blank lookup value is the number 0. An
+    /// error, an array or a pending value has none.
+    pub(crate) fn for_lookup_value(value: &LiteralValue, date_system: DateSystem) -> Option<Self> {
+        match value {
+            LiteralValue::Empty => Some(Self::Number(0.0)),
+            other => Self::for_cell(other, date_system),
+        }
+    }
+
+    /// The key of a searched cell. A blank cell, an error, an array or a
+    /// pending value has none: the search never compares it.
+    pub(crate) fn for_cell(value: &LiteralValue, date_system: DateSystem) -> Option<Self> {
+        match value {
+            LiteralValue::Boolean(b) => Some(Self::Boolean(*b)),
+            LiteralValue::Text(s) => Some(Self::Text(crate::text_collation::TextSortKey::new(s))),
+            LiteralValue::Empty
+            | LiteralValue::Error(_)
+            | LiteralValue::Array(_)
+            | LiteralValue::Pending => None,
+            other => other
+                .as_serial_number_for(date_system)
+                .filter(|n| !n.is_nan())
+                .map(Self::Number),
+        }
+    }
+
+    fn kind(&self) -> usize {
+        match self {
+            Self::Number(_) => 0,
+            Self::Text(_) => 1,
+            Self::Boolean(_) => 2,
+        }
+    }
+
+    /// `self` against `other`, or `None` for keys of different kinds.
+    fn compare(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a.partial_cmp(b),
+            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
+            (Self::Boolean(a), Self::Boolean(b)) => Some(a.cmp(b)),
+            _ => None,
+        }
+    }
+}
+
+/// A position in the tables of [`SearchCells`]. A searched vector is one row
+/// or one column of a sheet, or of an array no larger, so it fits.
+fn table_position(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
+/// The cells one approximate-match search runs over, keyed once. The search
+/// of [`excel_approximate_search`] steps forward over the cells it cannot
+/// compare and scans the run of equal values it hits: both are linear, so
+/// the two tables that make them O(1) are built on first need and kept for
+/// the next search of the same vector (an array of lookup values).
+pub(crate) struct SearchCells {
+    keys: Vec<Option<LookupKey>>,
+    len: usize,
+    /// Per key kind, the first position at or after `i` holding a key of
+    /// that kind (`keys.len()` when none).
+    next_comparable: [std::cell::OnceCell<Vec<u32>>; LookupKey::KINDS],
+    /// The last position of the run of equal keys starting at `i`.
+    run_end: std::cell::OnceCell<Vec<u32>>,
+}
+
+impl SearchCells {
+    /// The cells `values`, followed by blank cells up to `len` (the trimmed
+    /// tail of a whole-column reference). `len` is never less than
+    /// `values.len()`.
+    pub(crate) fn new<'v>(
+        values: impl IntoIterator<Item = &'v LiteralValue>,
+        len: usize,
+        date_system: DateSystem,
+    ) -> Self {
+        let keys: Vec<_> = values
+            .into_iter()
+            .map(|v| LookupKey::for_cell(v, date_system))
+            .collect();
+        Self {
+            len: len.max(keys.len()),
+            keys,
+            next_comparable: Default::default(),
+            run_end: Default::default(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The cell at `i` against `needle`, or `None` when it cannot compare.
+    fn compare(&self, i: usize, needle: &LookupKey) -> Option<std::cmp::Ordering> {
+        self.keys.get(i)?.as_ref()?.compare(needle)
+    }
+
+    fn next_comparable(&self, kind: usize) -> &[u32] {
+        self.next_comparable[kind].get_or_init(|| {
+            let n = self.keys.len();
+            let mut next = vec![table_position(n); n + 1];
+            for i in (0..n).rev() {
+                next[i] = match &self.keys[i] {
+                    Some(key) if key.kind() == kind => table_position(i),
+                    _ => next[i + 1],
+                };
+            }
+            next
+        })
+    }
+
+    fn run_end(&self) -> &[u32] {
+        self.run_end.get_or_init(|| {
+            let n = self.keys.len();
+            let mut end = vec![0u32; n];
+            for i in (0..n).rev() {
+                let continues = i + 1 < n
+                    && matches!(
+                        (&self.keys[i], &self.keys[i + 1]),
+                        (Some(a), Some(b)) if a.compare(b) == Some(std::cmp::Ordering::Equal)
+                    );
+                end[i] = if continues {
+                    end[i + 1]
+                } else {
+                    table_position(i)
+                };
+            }
+            end
+        })
+    }
+
+    /// The first position after `mid` and before `hi` whose cell compares
+    /// with `needle`, and how it compares.
+    fn first_comparable_after(
+        &self,
+        mid: usize,
+        hi: usize,
+        needle: &LookupKey,
+    ) -> Option<(usize, std::cmp::Ordering)> {
+        let start = mid + 1;
+        if start >= self.keys.len() {
+            return None;
+        }
+        let next = self.next_comparable(needle.kind())[start] as usize;
+        if next >= hi {
+            return None;
+        }
+        Some((next, self.compare(next, needle)?))
+    }
+
+    /// The last position before `hi` of the run of cells equal to the cell
+    /// at `mid`, which equals the needle.
+    fn end_of_equal_run(&self, mid: usize, hi: usize) -> usize {
+        (self.run_end()[mid] as usize).min(hi - 1)
+    }
+}
+
+/// Excel's approximate-match search (largest value <= needle), as LOOKUP,
+/// VLOOKUP(..,TRUE) and MATCH(..,1) run it in Excel. No sort check. Cells
+/// from `values.len()` up to `len` are blank (the trimmed tail of a
+/// whole-column reference). Returns a 0-based position, or None (#N/A).
+///
+/// Microsoft does not document it; this is Apache POI's reconstruction
+/// (`LookupUtils.performBinarySearch`), without its exception for a step
+/// forward that reaches the last cell before `hi`, which Excel contradicts.
+/// `lo` and `hi` are exclusive bounds, and the midpoint is the lower one. A
+/// cell the search cannot compare (blank, error, another type) sends it
+/// forward to the first one it can before `hi`; when there is none, the
+/// range ends before the midpoint. A cell equal to the needle ends the search
+/// at the end of its run of equal cells.
+pub(crate) fn excel_approximate_search(cells: &SearchCells, needle: &LookupKey) -> Option<usize> {
+    use std::cmp::Ordering;
+
+    let (mut lo, mut hi) = (-1isize, cells.len() as isize);
+    loop {
+        if hi - lo < 2 {
+            return usize::try_from(lo).ok();
+        }
+        let mut mid = lo + (hi - lo) / 2;
+        let ord = match cells.compare(mid as usize, needle) {
+            Some(ord) => ord,
+            None => match cells.first_comparable_after(mid as usize, hi as usize, needle) {
+                None => {
+                    hi = mid;
+                    continue;
+                }
+                Some((next, ord)) => {
+                    mid = next as isize;
+                    ord
+                }
+            },
+        };
+        match ord {
+            Ordering::Less => lo = mid,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Some(cells.end_of_equal_run(mid as usize, hi as usize)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod excel_search_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::cmp::Ordering;
+
+    /// The search as the plan writes it, with linear steps and scans: the
+    /// reference the indexed search must agree with.
+    fn plain_search(cells: &SearchCells, needle: &LookupKey) -> Option<usize> {
+        let compare = |i: isize| cells.compare(i as usize, needle);
+        let (mut lo, mut hi) = (-1isize, cells.len() as isize);
+        loop {
+            if hi - lo < 2 {
+                return usize::try_from(lo).ok();
+            }
+            let mut mid = lo + (hi - lo) / 2;
+            let ord = match compare(mid) {
+                Some(ord) => ord,
+                None => match ((mid + 1)..hi).find_map(|i| compare(i).map(|o| (i, o))) {
+                    None => {
+                        hi = mid;
+                        continue;
+                    }
+                    Some((next, ord)) => {
+                        mid = next;
+                        ord
+                    }
+                },
+            };
+            match ord {
+                Ordering::Less => lo = mid,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => {
+                    let mut end = mid;
+                    while end + 1 < hi && compare(end + 1) == Some(Ordering::Equal) {
+                        end += 1;
+                    }
+                    return Some(end as usize);
+                }
+            }
+        }
+    }
+
+    fn e() -> LiteralValue {
+        LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div))
+    }
+    const B: LiteralValue = LiteralValue::Empty;
+
+    fn n(v: f64) -> LiteralValue {
+        LiteralValue::Number(v)
+    }
+    fn t(s: &str) -> LiteralValue {
+        LiteralValue::Text(s.into())
+    }
+    fn nums(vs: &[f64]) -> Vec<LiteralValue> {
+        vs.iter().copied().map(n).collect()
+    }
+    /// Numbers, `_` for a blank cell and `#` for an error: `"3,1,_,#,3"`.
+    fn cells(spec: &str) -> Vec<LiteralValue> {
+        spec.split(',')
+            .map(|c| match c {
+                "_" => B,
+                "#" => e(),
+                num => n(num.parse().unwrap()),
+            })
+            .collect()
+    }
+
+    /// The 1-based position Excel's search returns, 0 for #N/A.
+    fn search(values: &[LiteralValue], len: usize, needle: &LiteralValue) -> usize {
+        let cells = SearchCells::new(values, len, DateSystem::Excel1900);
+        let key = LookupKey::for_lookup_value(needle, DateSystem::Excel1900).unwrap();
+        let found = excel_approximate_search(&cells, &key);
+        assert_eq!(found, plain_search(&cells, &key), "indexed vs plain");
+        found.map_or(0, |i| i + 1)
+    }
+
+    fn search_all(values: &[LiteralValue], needle: &LiteralValue) -> usize {
+        search(values, values.len(), needle)
+    }
+
+    /// The 17 published Excel results of the plan's "Evidence" section.
+    #[test]
+    fn published_excel_results() {
+        let t5: Vec<f64> = std::iter::repeat_n(33.0, 10)
+            .chain([8., 33., 33., 6., 33., 33., 4., 33., 33., 33., 33.])
+            .collect();
+        let tab6: Vec<f64> = [33., 33., 33., 33., 10., 33., 33., 33., 5., 33., 100.]
+            .into_iter()
+            .chain(std::iter::repeat_n(33.0, 9))
+            .chain([22.])
+            .collect();
+        let mrexcel: Vec<LiteralValue> = ["w", "x", "y", "z", "zz", "Ω", "ΩΩ"]
+            .iter()
+            .map(|s| t(s))
+            .chain(std::iter::repeat_n(B, 4))
+            .chain(["w", "x", "y", "z", "zz", "Ω", "ΩΩ"].iter().map(|s| t(s)))
+            .collect();
+        let mut z_errors: Vec<LiteralValue> = std::iter::repeat_with(e).take(18).collect();
+        z_errors[3] = n(1.0);
+        z_errors[14] = n(1.0);
+
+        let cases: Vec<(&str, Vec<LiteralValue>, LiteralValue, usize)> = vec![
+            ("issue {1,#DIV/0!,1}", cells("1,#,1"), n(2.), 3),
+            ("issue {1,#,#,1,1}", cells("1,#,#,1,1"), n(2.), 5),
+            ("issue control", nums(&[1., 1., 1.]), n(2.), 3),
+            (
+                "POI tab1",
+                nums(&[33., 33., 33., 100., 33., 33., 33., 33., 33., 33.]),
+                n(33.),
+                10,
+            ),
+            (
+                "POI tab2",
+                nums(&[33., 33., 33., 33., 100., 33., 33., 33., 33., 33.]),
+                n(33.),
+                4,
+            ),
+            (
+                "POI tab3",
+                nums(&[33., 33., 33., 33., 33., 33., 5., 33., 100., 33.]),
+                n(33.),
+                6,
+            ),
+            (
+                "POI tab4",
+                nums(&[32., 32., 32., 31., 100., 32., 32., 32., 32., 32.]),
+                n(33.),
+                4,
+            ),
+            ("POI tab5 (33)", nums(&t5), n(33.), 16),
+            ("POI tab5 (10)", nums(&t5), n(10.), 11),
+            ("POI tab6", nums(&tab6), n(33.), 8),
+            (
+                "MS Q&A 7 values",
+                nums(&[1., 1., 1., 1., 1., 0., 1.]),
+                n(1.),
+                5,
+            ),
+            (
+                "MS Q&A 15 values, -1",
+                nums(&[1., 1., 1., 1., 1., 0., 1., -1., 1., 1., 1., 1., 1., 0., 1.]),
+                n(1.),
+                13,
+            ),
+            (
+                "MS Q&A 15 values, 2",
+                nums(&[1., 1., 1., 1., 1., 0., 1., 2., 1., 1., 1., 1., 1., 0., 1.]),
+                n(1.),
+                5,
+            ),
+            ("MrExcel z", mrexcel.clone(), t("z"), 15),
+            ("MrExcel Omega", mrexcel, t("Ω"), 17),
+            ("MATCH(9.99E+307,1/(..=\"z\"))", z_errors, n(9.99e307), 15),
+            (
+                "MAP-994",
+                vec![t("MAP-994"), t("MAP-10977"), t("MAP-320")],
+                t("MAP-994"),
+                3,
+            ),
+        ];
+        for (name, values, needle, excel) in cases {
+            assert_eq!(search_all(&values, &needle), excel, "{name}");
+        }
+    }
+
+    /// The expectations of the five unit tests of the textbook search that
+    /// LOOKUP ran before.
+    #[test]
+    fn sorted_data() {
+        let v = nums(&[10., 20., 30.]);
+        assert_eq!(search_all(&[], &n(1.)), 0);
+        assert_eq!(search_all(&v, &n(5.)), 0);
+        assert_eq!(search_all(&v, &n(20.)), 2);
+        assert_eq!(search_all(&v, &n(25.)), 2);
+        assert_eq!(search_all(&v, &n(100.)), 3);
+    }
+
+    /// Excel's step rule (probe cases 8, 9, 17–19 and R1–R4): a step forward
+    /// that reaches a larger cell ends the range before that cell, the last
+    /// one before `hi` included.
+    #[test]
+    fn step_rule() {
+        assert_eq!(search_all(&cells("3,1,_,3,1"), &n(2.)), 2);
+        assert_eq!(search_all(&cells("3,1,_,_,3"), &n(2.)), 2);
+        assert_eq!(search_all(&cells("3,1,_,_,_,_,3"), &n(2.)), 0);
+        assert_eq!(search_all(&cells("_,2,1,_,#,_,3"), &n(2.)), 3);
+        assert_eq!(search_all(&cells("1,2,1,_,_,_,3"), &n(2.)), 3);
+        assert_eq!(search_all(&cells("3,2,#,#,3"), &n(2.)), 2);
+        assert_eq!(search_all(&cells("5,#,#,#,1"), &n(2.)), 5);
+        assert_eq!(search_all(&cells("1,#,#,2,2,5"), &n(2.)), 5);
+        assert_eq!(search_all(&cells("9,8,7,6,5"), &n(7.)), 3);
+    }
+
+    /// The type table: only keys of the needle's kind compare, exactly.
+    #[test]
+    fn keys_of_another_kind_never_compare() {
+        use LiteralValue::{Boolean, Int};
+        let ds = DateSystem::Excel1900;
+        let key = |v: &LiteralValue| LookupKey::for_cell(v, ds);
+        assert_eq!(key(&Int(2)), Some(LookupKey::Number(2.0)));
+        assert_eq!(
+            key(&LiteralValue::Date(
+                chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()
+            )),
+            Some(LookupKey::Number(45293.0))
+        );
+        assert_eq!(
+            key(&t("AbC")),
+            Some(LookupKey::Text(crate::text_collation::TextSortKey::new(
+                "abc"
+            )))
+        );
+        assert_eq!(
+            key(&t("2")),
+            Some(LookupKey::Text(crate::text_collation::TextSortKey::new(
+                "2"
+            )))
+        );
+        assert_eq!(key(&Boolean(true)), Some(LookupKey::Boolean(true)));
+        assert_eq!(key(&B), None);
+        assert_eq!(key(&e()), None);
+        assert_eq!(key(&LiteralValue::Pending), None);
+        assert_eq!(key(&LiteralValue::Array(vec![vec![n(1.)]])), None);
+        assert_eq!(
+            LookupKey::for_lookup_value(&B, ds),
+            Some(LookupKey::Number(0.0))
+        );
+        assert_eq!(LookupKey::for_lookup_value(&e(), ds), None);
+
+        // Probe cases 10–14 and 22–29.
+        assert_eq!(search_all(&[n(1.), t("2"), n(3.)], &n(2.)), 1);
+        assert_eq!(search_all(&[n(1.), Boolean(true), n(3.)], &n(2.)), 1);
+        assert_eq!(search_all(&[Boolean(true)], &n(1.)), 0);
+        let mixed = [n(1.), t("a"), n(2.), t("b"), n(3.)];
+        assert_eq!(search_all(&mixed, &n(2.)), 3);
+        assert_eq!(
+            search_all(&[Boolean(false), Boolean(true)], &Boolean(true)),
+            2
+        );
+        assert_eq!(search_all(&[t("A"), t("B"), t("C")], &t("b")), 2);
+        assert_eq!(search_all(&[t("A"), t("a")], &t("a")), 2);
+        assert_eq!(search_all(&nums(&[-1., 0., 1.]), &B), 2);
+        assert_eq!(search_all(&nums(&[1., 2., 3.]), &t("2")), 0);
+        assert_eq!(search_all(&[t("1"), t("10"), t("2")], &t("2")), 3);
+        assert_eq!(search_all(&nums(&[1., 2., 3.]), &Boolean(true)), 0);
+        assert_eq!(search_all(&[n(0.1 + 0.2)], &n(0.3)), 0);
+        assert_eq!(search_all(&nums(&[0., 1e-13]), &n(0.)), 1);
+        assert_eq!(search_all(&nums(&[-0.0]), &n(0.)), 1);
+        assert_eq!(search_all(&[t(""), t("a")], &t("")), 1);
+        assert_eq!(search_all(&[t(""), t("a")], &B), 0);
+        assert_eq!(search_all(&[B, n(1.)], &n(5.)), 2);
+    }
+
+    /// `T1:T6` against `T:T` (probe cases 20a–20c): the blank tail of a
+    /// whole column moves the probes.
+    #[test]
+    fn declared_length_moves_the_probes() {
+        let v = nums(&[5., 6., 9., 1., 8., 4.]);
+        assert_eq!(search(&v, 6, &n(1.)), 0);
+        assert_eq!(search(&v, 100, &n(1.)), 0);
+        assert_eq!(search(&v, 1_048_576, &n(1.)), 4);
+    }
+
+    fn cell() -> impl Strategy<Value = LiteralValue> {
+        prop_oneof![
+            (0i64..4).prop_map(|i| LiteralValue::Number(i as f64)),
+            (0usize..3).prop_map(|i| LiteralValue::Text(["a", "B", "b"][i].into())),
+            any::<bool>().prop_map(LiteralValue::Boolean),
+            Just(LiteralValue::Empty),
+            Just(LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na))),
+        ]
+    }
+
+    proptest! {
+        /// The indexed search equals the plain loop.
+        #[test]
+        fn indexed_search_equals_the_plain_loop(
+            values in proptest::collection::vec(cell(), 0..40),
+            tail in 0usize..20,
+            needle in cell(),
+        ) {
+            let cells = SearchCells::new(&values, values.len() + tail, DateSystem::Excel1900);
+            if let Some(key) = LookupKey::for_lookup_value(&needle, DateSystem::Excel1900) {
+                prop_assert_eq!(
+                    excel_approximate_search(&cells, &key),
+                    plain_search(&cells, &key)
+                );
+            }
+        }
     }
 }

@@ -6,8 +6,8 @@ readonly PUBLIC_API_VERSION="0.52.0"
 readonly PUBLIC_API_VERSION_REQ="=${PUBLIC_API_VERSION}"
 readonly INSTALLER_TOOLCHAIN="1.93.0"
 readonly INSTALLER_RUSTC="rustc 1.93.0 (254b59607 2026-01-19)"
-readonly RUSTDOC_TOOLCHAIN="nightly-2026-02-16"
-readonly RUSTDOC_RUSTC="rustc 1.95.0-nightly (873b4beb0 2026-02-15)"
+readonly RUSTDOC_TOOLCHAIN="nightly-2026-09-09"
+readonly RUSTDOC_RUSTC="rustc 1.100.0-nightly (4aa1fbcf4 2026-09-08)"
 readonly TARGET="x86_64-unknown-linux-gnu"
 readonly SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly ROOT="$(CDPATH= cd -P -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -26,6 +26,7 @@ readonly -a ALL_CRATES=(
   formualizer-parse
   formualizer-eval
   formualizer-workbook
+  formualizer-cli
   formualizer-sheetport
   sheetport-spec
   formualizer-macros
@@ -58,6 +59,9 @@ feature_profile() {
     formualizer)
       printf '%s\n' 'common,parse,eval,workbook,sheetport,calamine,xlsx-recalc,json,csv,umya,umya3,tracing,tracing_chrome,system-clock'
       ;;
+    formualizer-cli)
+      printf '%s\n' 'signals,system-clock'
+      ;;
     formualizer-common)
       printf '%s\n' 'serde'
       ;;
@@ -68,7 +72,7 @@ feature_profile() {
       printf '%s\n' 'system-clock,serde,tracing,tracing_chrome,perf_instrumentation,formula_plane_diagnostics'
       ;;
     formualizer-workbook)
-      printf '%s\n' 'system-clock,json,csv,calamine,xlsx-recalc,umya,umya3,mmap,io_builtins,import_range,webservice,tracing,perf_instrumentation,compression,calamine_integration,umya_integration,wasm_plugins,wasm_runtime_wasmtime'
+      printf '%s\n' 'system-clock,json,csv,calamine,xlsx-recalc,umya,umya3,mmap,tracing,perf_instrumentation,calamine_integration,umya_integration,wasm_plugins,wasm_runtime_wasmtime'
       ;;
     formualizer-sheetport)
       printf '%s\n' 'system-clock,umya'
@@ -85,12 +89,15 @@ feature_profile() {
 excluded_features() {
   case "$1" in
     formualizer)
-      printf '%s\n' 'js-runtime,wasm-js'
+      printf '%s\n' 'arrow,js-runtime,wasm-js'
       ;;
     formualizer-eval)
-      printf '%s\n' 'benchmark_internal,js-runtime,test-support'
+      printf '%s\n' 'benchmark_internal,js-runtime,legacy_oracle,test-support,unified_authority'
       ;;
-    formualizer-workbook|formualizer-sheetport)
+    formualizer-workbook)
+      printf '%s\n' 'arrow,benchmark_internal,js-runtime'
+      ;;
+    formualizer-sheetport)
       printf '%s\n' 'benchmark_internal,js-runtime'
       ;;
     *)
@@ -146,7 +153,9 @@ select_crates() {
       usage
       exit 2
     fi
-    for selected in "${SELECTED_CRATES[@]}"; do
+    # Bash < 4.4 treats "${array[@]}" on an empty array as unbound under
+    # `set -u`; the `+` form expands to nothing instead.
+    for selected in "${SELECTED_CRATES[@]+"${SELECTED_CRATES[@]}"}"; do
       if [[ "$crate" == "$selected" ]]; then
         echo "error: duplicate public API crate: ${crate}" >&2
         usage
