@@ -4,6 +4,10 @@ All notable changes to Formualizer will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-15
+
+- Convexent fork release: upstream 0.17.1 with no engine changes. Rust product crates and Python/npm bindings are aligned at 0.17.2 so the fork's wheels carry their own version; the GitHub release attaches the wheels and sdist (see docs/UPSTREAM_SYNC.md, sync 2026-12-15).
+
 ## [0.17.1] - 2026-12-09
 
 Formualizer 0.17.1 is a hardening, performance, and Excel-parity patch release with no Rust public API changes. It delivers 219×–448× faster XLSX array-formula loading (#758, #765), 11× lower peak WASM memory and O(precedents) targeted evaluation for `[#This Row]` structured table columns (#719, #763), and another wave of resource-budget, deadline, and Excel compatibility fixes.
