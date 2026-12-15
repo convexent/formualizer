@@ -5,14 +5,137 @@ use crate::traits::{
     SpreadsheetReader, SpreadsheetWriter, TableDefinition,
 };
 use crate::traits::{DefinedName, DefinedNameDefinition, DefinedNameScope};
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use formualizer_eval::engine::{FormulaIngestBatch, FormulaIngestRecord};
+
+/// Insertion-ordered map of `sheet_name -> JsonSheet` so JSON loading and
+/// saving preserve the document's sheet order (affecting `SHEET()` indices).
+#[derive(Debug, Default, Clone)]
+struct OrderedSheets {
+    entries: Vec<(String, JsonSheet)>,
+}
+
+impl OrderedSheets {
+    fn get(&self, name: &str) -> Option<&JsonSheet> {
+        self.entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut JsonSheet> {
+        self.entries
+            .iter_mut()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+
+    fn entry_or_default(&mut self, name: &str) -> &mut JsonSheet {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == name) {
+            return &mut self.entries[pos].1;
+        }
+        self.entries.push((name.to_string(), JsonSheet::default()));
+        &mut self.entries.last_mut().expect("just pushed").1
+    }
+
+    fn insert(&mut self, name: String, sheet: JsonSheet) {
+        if let Some(existing) = self.entries.iter_mut().find(|(k, _)| k == &name) {
+            existing.1 = sheet;
+        } else {
+            self.entries.push((name, sheet));
+        }
+    }
+
+    fn remove(&mut self, name: &str) -> Option<JsonSheet> {
+        let pos = self.entries.iter().position(|(k, _)| k == name)?;
+        Some(self.entries.remove(pos).1)
+    }
+
+    fn rename(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        let Some(old_pos) = self.entries.iter().position(|(k, _)| k == old) else {
+            return;
+        };
+        if let Some(new_pos) = self.entries.iter().position(|(k, _)| k == new) {
+            let sheet = self.entries.remove(old_pos).1;
+            let target = if old_pos < new_pos {
+                new_pos - 1
+            } else {
+                new_pos
+            };
+            self.entries[target].1 = sheet;
+        } else {
+            self.entries[old_pos].0 = new.to_string();
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &JsonSheet> {
+        self.entries.iter().map(|(_, v)| v)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &JsonSheet)> {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl<'a> IntoIterator for &'a OrderedSheets {
+    type Item = (&'a String, &'a JsonSheet);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, JsonSheet)>,
+        fn(&'a (String, JsonSheet)) -> (&'a String, &'a JsonSheet),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl Serialize for OrderedSheets {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (name, sheet) in &self.entries {
+            map.serialize_entry(name, sheet)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedSheets {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OrderedSheetsVisitor;
+
+        impl<'de> Visitor<'de> for OrderedSheetsVisitor {
+            type Value = OrderedSheets;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of sheet names to sheet objects")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut sheets = OrderedSheets {
+                    entries: Vec::with_capacity(map.size_hint().unwrap_or(0)),
+                };
+                while let Some((name, sheet)) = map.next_entry::<String, JsonSheet>()? {
+                    sheets.insert(name, sheet);
+                }
+                Ok(sheets)
+            }
+        }
+
+        deserializer.deserialize_map(OrderedSheetsVisitor)
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 struct JsonWorkbook {
@@ -27,7 +150,7 @@ struct JsonWorkbook {
     defined_names: Vec<JsonDefinedName>,
 
     #[serde(default)]
-    sheets: BTreeMap<String, JsonSheet>,
+    sheets: OrderedSheets,
 }
 
 type FormulaBatch = FormulaIngestBatch;
@@ -271,7 +394,7 @@ impl JsonAdapter {
 
     // Backend-specific helpers (not part of SpreadsheetWriter)
     fn ensure_sheet_mut(&mut self, name: &str) -> &mut JsonSheet {
-        self.data.sheets.entry(name.to_string()).or_default()
+        self.data.sheets.entry_or_default(name)
     }
 
     pub fn set_dimensions(&mut self, sheet: &str, dims: Option<(u32, u32)>) {
@@ -476,7 +599,7 @@ impl SpreadsheetWriter for JsonAdapter {
         col: u32,
         data: CellData,
     ) -> Result<(), Self::Error> {
-        let sheet_entry = self.data.sheets.entry(sheet.to_string()).or_default();
+        let sheet_entry = self.data.sheets.entry_or_default(sheet);
         if let Some(cell) = sheet_entry
             .cells
             .iter_mut()
@@ -523,7 +646,7 @@ impl SpreadsheetWriter for JsonAdapter {
     }
 
     fn create_sheet(&mut self, name: &str) -> Result<(), Self::Error> {
-        self.data.sheets.entry(name.to_string()).or_default();
+        self.data.sheets.entry_or_default(name);
         Ok(())
     }
 
@@ -533,9 +656,7 @@ impl SpreadsheetWriter for JsonAdapter {
     }
 
     fn rename_sheet(&mut self, old: &str, new: &str) -> Result<(), Self::Error> {
-        if let Some(sheet) = self.data.sheets.remove(old) {
-            self.data.sheets.insert(new.to_string(), sheet);
-        }
+        self.data.sheets.rename(old, new);
         Ok(())
     }
 
@@ -577,6 +698,16 @@ impl SpreadsheetWriter for JsonAdapter {
     }
 }
 
+/// A table or defined-name range past the last row (1,048,576) or column
+/// (16,384) of the grid.
+#[cold]
+fn out_of_grid_error(kind: &str, name: &str) -> IoError {
+    IoError::Backend {
+        backend: "json".to_string(),
+        message: format!("{kind} `{name}` has a range outside the sheet grid"),
+    }
+}
+
 fn literal_to_json(v: &formualizer_common::LiteralValue) -> JsonValue {
     use formualizer_common::LiteralValue as L;
     match v {
@@ -607,7 +738,9 @@ fn json_to_literal(
     use formualizer_common::LiteralValue as L;
     Ok(match v {
         JsonValue::Int(i) => L::Int(*i),
-        JsonValue::Number(n) => L::Number(*n),
+        // JSON text has no NaN or infinity, but a deserializer that admits
+        // them gets #NUM!, as the other loaders store them.
+        JsonValue::Number(n) => L::Number(*n).finite_or_num_error(),
         JsonValue::Text(s) => L::Text(s.clone()),
         JsonValue::Boolean(b) => L::Boolean(*b),
         JsonValue::Empty => L::Empty,
@@ -631,8 +764,8 @@ fn json_to_literal(
             Err(_) => L::Text(s.clone()),
         },
         JsonValue::DateTime(s) => {
-            let parsed = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-                .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"));
+            let parsed = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"));
             match parsed {
                 Ok(dt) => L::DateTime(dt),
                 Err(_) if opts.strict_dates => {
@@ -644,7 +777,7 @@ fn json_to_literal(
                 Err(_) => L::Text(s.clone()),
             }
         }
-        JsonValue::Time(s) => match chrono::NaiveTime::parse_from_str(s, "%H:%M:%S") {
+        JsonValue::Time(s) => match chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f") {
             Ok(t) => L::Time(t),
             Err(_) if opts.strict_dates => {
                 return Err(IoError::Backend {
@@ -821,14 +954,14 @@ where
                     let sc0 = sc.saturating_sub(1);
                     let er0 = er.saturating_sub(1);
                     let ec0 = ec.saturating_sub(1);
-                    let start_ref = formualizer_eval::reference::CellRef::new(
-                        sheet_id,
-                        formualizer_eval::reference::Coord::new(sr0, sc0, true, true),
-                    );
-                    let end_ref = formualizer_eval::reference::CellRef::new(
-                        sheet_id,
-                        formualizer_eval::reference::Coord::new(er0, ec0, true, true),
-                    );
+                    let (Ok(start), Ok(end)) = (
+                        formualizer_eval::reference::Coord::try_new(sr0, sc0, true, true),
+                        formualizer_eval::reference::Coord::try_new(er0, ec0, true, true),
+                    ) else {
+                        return Err(out_of_grid_error("table", &table.name));
+                    };
+                    let start_ref = formualizer_eval::reference::CellRef::new(sheet_id, start);
+                    let end_ref = formualizer_eval::reference::CellRef::new(sheet_id, end);
                     let range_ref = formualizer_eval::reference::RangeRef::new(start_ref, end_ref);
                     engine.define_table(
                         &table.name,
@@ -852,49 +985,21 @@ where
                 }
             } else {
                 let mut formulas: Vec<FormulaIngestRecord> = Vec::new();
+                let mut staging = super::formula_grouping::GroupedFormulaStaging::new();
                 for c in &sheet.cells {
                     if let Some(f) = &c.formula {
                         if f.is_empty() {
                             continue;
                         }
-                        let with_eq = if f.starts_with('=') {
-                            f.clone()
-                        } else {
-                            format!("={f}")
-                        };
-                        match formualizer_parse::parser::parse(&with_eq) {
-                            Ok(parsed) => {
-                                let ast_id = engine.intern_formula_ast(&parsed);
-                                formulas.push(FormulaIngestRecord::new(
-                                    c.row,
-                                    c.col,
-                                    ast_id,
-                                    Some(Arc::<str>::from(with_eq.clone())),
-                                ));
-                            }
-                            Err(e) => {
-                                if let Some(recovered) = engine
-                                    .handle_formula_parse_error(
-                                        name,
-                                        c.row,
-                                        c.col,
-                                        &with_eq,
-                                        e.to_string(),
-                                    )
-                                    .map_err(IoError::Engine)?
-                                {
-                                    let ast_id = engine.intern_formula_ast(&recovered);
-                                    formulas.push(FormulaIngestRecord::new(
-                                        c.row,
-                                        c.col,
-                                        ast_id,
-                                        Some(Arc::<str>::from(with_eq.clone())),
-                                    ));
-                                }
-                            }
+                        if let Some(record) = staging
+                            .stage(engine, name, c.row, c.col, f)
+                            .map_err(IoError::Engine)?
+                        {
+                            formulas.push(record);
                         }
                     }
                 }
+                staging.finish(engine);
                 if !formulas.is_empty() {
                     eager_formula_batches.push(FormulaIngestBatch::new(name.clone(), formulas));
                 }
@@ -982,11 +1087,17 @@ where
                         let er0 = address.end_row.saturating_sub(1);
                         let ec0 = address.end_col.saturating_sub(1);
 
-                        let start_ref = CellRef::new(sheet_id, Coord::new(sr0, sc0, true, true));
+                        let (Ok(start), Ok(end)) = (
+                            Coord::try_new(sr0, sc0, true, true),
+                            Coord::try_new(er0, ec0, true, true),
+                        ) else {
+                            return Err(out_of_grid_error("defined name", &dn.name));
+                        };
+                        let start_ref = CellRef::new(sheet_id, start);
                         if sr0 == er0 && sc0 == ec0 {
                             NamedDefinition::Cell(start_ref)
                         } else {
-                            let end_ref = CellRef::new(sheet_id, Coord::new(er0, ec0, true, true));
+                            let end_ref = CellRef::new(sheet_id, end);
                             let range_ref =
                                 formualizer_eval::reference::RangeRef::new(start_ref, end_ref);
                             NamedDefinition::Range(range_ref)

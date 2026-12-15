@@ -32,6 +32,10 @@ pub struct DataStore {
 }
 
 impl DataStore {
+    pub(crate) fn has_three_dimensional_refs(&self) -> bool {
+        self.asts.has_three_dimensional_refs()
+    }
+
     pub fn new() -> Self {
         Self {
             scalars: ScalarArena::new(),
@@ -317,6 +321,18 @@ impl DataStore {
         self.asts.resolve_string(id)
     }
 
+    pub(crate) fn sheet_names(&self) -> impl Iterator<Item = StringId> + '_ {
+        self.asts.sheet_names()
+    }
+
+    pub(crate) fn function_names(&self) -> impl Iterator<Item = StringId> + '_ {
+        self.asts.function_names()
+    }
+
+    pub(crate) fn resolution_revision(&self) -> u64 {
+        self.asts.resolution_revision()
+    }
+
     pub(crate) fn ast_strings(&self) -> &StringInterner {
         self.asts.strings()
     }
@@ -329,8 +345,50 @@ impl DataStore {
         self.reconstruct_reference_type(ref_type, sheet_registry)
     }
 
-    pub fn get_node(&self, id: AstNodeId) -> Option<&super::ast::AstNodeData> {
+    /// See [`super::ast::AstArena::compact`].
+    pub(crate) fn compact_asts(
+        &mut self,
+        roots: impl IntoIterator<Item = AstNodeId>,
+    ) -> (Vec<u32>, super::string_interner::StringGarbage) {
+        self.asts.compact(roots)
+    }
+
+    pub(crate) fn ast_node_count(&self) -> usize {
+        self.asts.node_count()
+    }
+
+    pub(crate) fn expanded_node(&self, id: AstNodeId) -> Option<super::ast::AstNodeData> {
+        self.asts.get(id).map(|node| self.asts.expand_node(node))
+    }
+
+    /// See [`super::ast::AstArena::get_compact_ref`].
+    pub fn get_compact_ref(&self, id: super::ast::RefId) -> Option<&CompactRefType> {
+        self.asts.get_compact_ref(id)
+    }
+
+    pub(crate) fn compact_ref(&self, id: super::ast::RefId) -> &CompactRefType {
+        self.asts.compact_ref(id)
+    }
+
+    pub fn get_node(&self, id: AstNodeId) -> Option<&super::ast::AstNodeData<super::ast::RefId>> {
         self.asts.get(id)
+    }
+
+    /// SUBTOTAL/AGGREGATE call bits of the formula rooted at `id` (see
+    /// `AstNodeEntry::subtotal_calls`).
+    pub(crate) fn ast_subtotal_calls(&self, id: AstNodeId) -> u8 {
+        self.asts.subtotal_calls(id) & (super::ast::SUBTOTAL_CALL | super::ast::AGGREGATE_CALL)
+    }
+
+    /// Conservative visibility guard metadata, including dotted reducer names.
+    /// Unlike `ast_subtotal_calls`, this is not a nested-evaluation policy.
+    pub(crate) fn ast_calls_visibility_reducer(&self, id: AstNodeId) -> bool {
+        self.asts.subtotal_calls(id) != 0
+    }
+
+    /// Whether `id` was explicitly wrapped in grouping parentheses.
+    pub(crate) fn ast_is_parenthesized(&self, id: AstNodeId) -> bool {
+        self.asts.is_parenthesized(id)
     }
 
     pub fn get_args(&self, id: AstNodeId) -> Option<&[AstNodeId]> {
@@ -349,6 +407,7 @@ impl DataStore {
             };
             match node {
                 super::ast::AstNodeData::Reference { ref_type, .. } => {
+                    let ref_type = self.compact_ref(*ref_type);
                     if let CompactRefType::Table { name_id, .. } = ref_type
                         && self.resolve_ast_string(*name_id).is_empty()
                     {
@@ -398,13 +457,18 @@ impl DataStore {
 
             ASTNodeType::UnaryOp { op, expr } => {
                 let expr_id = self.convert_ast_node(expr, sheet_registry);
-                self.asts.insert_unary_op(op, expr_id)
+                self.asts.insert_unary_op(*op, expr_id)
             }
 
             ASTNodeType::BinaryOp { op, left, right } => {
                 let left_id = self.convert_ast_node(left, sheet_registry);
                 let right_id = self.convert_ast_node(right, sheet_registry);
-                self.asts.insert_binary_op(op, left_id, right_id)
+                self.asts.insert_binary_op_with_paren(
+                    *op,
+                    left_id,
+                    right_id,
+                    node.is_parenthesized(),
+                )
             }
 
             ASTNodeType::Function { name, args } => {
@@ -412,7 +476,8 @@ impl DataStore {
                     .iter()
                     .map(|arg| self.convert_ast_node(arg, sheet_registry))
                     .collect();
-                self.asts.insert_function(name, arg_ids)
+                self.asts
+                    .insert_function_with_paren(name, arg_ids, node.is_parenthesized())
             }
 
             ASTNodeType::Array(rows) => {
@@ -431,18 +496,17 @@ impl DataStore {
                 self.asts.insert_array(rows_count, cols_count, elements)
             }
 
-            // Postfix call (e.g. LAMBDA immediate-invocation). The arena does
-            // not yet have a dedicated node kind for this, and full evaluator
-            // semantics are out of scope for the parser-side change. Store an
-            // unsupported-formula error literal so that downstream evaluation
-            // surfaces a clear #N/A!-style error instead of silently producing
-            // a wrong result.
-            ASTNodeType::Call { .. } => {
-                let value_ref = self.store_value(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::NImpl)
-                        .with_message("Immediate-invocation calls are not yet supported"),
-                ));
-                self.asts.insert_literal(value_ref)
+            // Postfix call (e.g. LAMBDA immediate-invocation), stored as a
+            // reserved-name function node whose first argument is the callee.
+            ASTNodeType::Call { callee, args } => {
+                let mut arg_ids = Vec::with_capacity(args.len() + 1);
+                arg_ids.push(self.convert_ast_node(callee, sheet_registry));
+                arg_ids.extend(
+                    args.iter()
+                        .map(|arg| self.convert_ast_node(arg, sheet_registry)),
+                );
+                self.asts
+                    .insert_function(super::ast::CALL_NODE_NAME, arg_ids)
             }
         }
     }
@@ -611,25 +675,26 @@ impl DataStore {
                 ref_type,
             } => {
                 let original = self.asts.resolve_string(*original_id).to_string();
-                let reference = self.reconstruct_reference_type(ref_type, sheet_registry);
+                let reference =
+                    self.reconstruct_reference_type(self.compact_ref(*ref_type), sheet_registry);
                 ASTNodeType::Reference {
                     original,
                     reference,
                 }
             }
 
-            AstNodeData::UnaryOp { op_id, expr_id } => {
-                let op = self.asts.resolve_string(*op_id).to_string();
+            AstNodeData::UnaryOp { operator, expr_id } => {
+                let op = *operator;
                 let expr = Box::new(self.reconstruct_ast_node(*expr_id, sheet_registry)?);
                 ASTNodeType::UnaryOp { op, expr }
             }
 
             AstNodeData::BinaryOp {
-                op_id,
+                operator,
                 left_id,
                 right_id,
             } => {
-                let op = self.asts.resolve_string(*op_id).to_string();
+                let op = *operator;
                 let left = Box::new(self.reconstruct_ast_node(*left_id, sheet_registry)?);
                 let right = Box::new(self.reconstruct_ast_node(*right_id, sheet_registry)?);
                 ASTNodeType::BinaryOp { op, left, right }
@@ -638,11 +703,16 @@ impl DataStore {
             AstNodeData::Function { name_id, .. } => {
                 let name = self.asts.resolve_string(*name_id).to_string();
                 let arg_ids = self.asts.get_function_args(id)?;
-                let args: Vec<ASTNode> = arg_ids
+                let mut args: Vec<ASTNode> = arg_ids
                     .iter()
                     .filter_map(|&arg_id| self.reconstruct_ast_node(arg_id, sheet_registry))
                     .collect();
-                ASTNodeType::Function { name, args }
+                if name == super::ast::CALL_NODE_NAME && !args.is_empty() {
+                    let callee = Box::new(args.remove(0));
+                    ASTNodeType::Call { callee, args }
+                } else {
+                    ASTNodeType::Function { name, args }
+                }
             }
 
             AstNodeData::Array { rows, cols, .. } => {
@@ -666,9 +736,19 @@ impl DataStore {
             }
         };
 
+        let source_token = if self.asts.is_parenthesized(id) {
+            Some(formualizer_parse::tokenizer::Token::new(
+                "(".to_string(),
+                formualizer_parse::tokenizer::TokenType::Paren,
+                formualizer_parse::tokenizer::TokenSubType::Open,
+            ))
+        } else {
+            None
+        };
+
         Some(ASTNode {
             node_type,
-            source_token: None, // Token information is not preserved in arena
+            source_token,
             contains_volatile: false,
         })
     }
@@ -923,6 +1003,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn visibility_reducer_prefixes_do_not_change_legacy_nested_skip_bits() {
+        let mut store = DataStore::new();
+        let registry = SheetRegistry::new();
+        for (formula, legacy) in [
+            ("=SUBTOTAL(9,1)", 1),
+            ("=_xlfn.SUBTOTAL(9,1)", 1),
+            ("=AGGREGATE(9,0,1)", 2),
+            ("=1+_xlws._xlfn.SUBTOTAL(109,1)", 0),
+            ("=_xll.AGGREGATE(9,0,1)", 0),
+            ("=FOO.SUBTOTAL(9,1)", 0),
+        ] {
+            let ast = formualizer_parse::parser::parse(formula).unwrap();
+            let id = store.store_ast(&ast, &registry);
+            assert!(store.ast_calls_visibility_reducer(id), "{formula}");
+            assert_eq!(store.ast_subtotal_calls(id), legacy, "{formula}");
+        }
+    }
+
+    #[test]
     fn test_data_store_empty_value() {
         let mut store = DataStore::new();
         let value_ref = store.store_value(LiteralValue::Empty);
@@ -1043,7 +1142,7 @@ mod tests {
 
         let ast = ASTNode {
             node_type: ASTNodeType::BinaryOp {
-                op: "+".to_string(),
+                op: formualizer_parse::BinaryOperator::Add,
                 left: Box::new(ASTNode {
                     node_type: ASTNodeType::Literal(LiteralValue::Number(1.0)),
                     source_token: None,
@@ -1064,7 +1163,7 @@ mod tests {
 
         match retrieved.node_type {
             ASTNodeType::BinaryOp { op, left, right } => {
-                assert_eq!(op, "+");
+                assert_eq!(op.as_str(), "+");
                 match left.node_type {
                     ASTNodeType::Literal(lit) => assert_eq!(lit, LiteralValue::Number(1.0)),
                     _ => panic!("Expected literal"),

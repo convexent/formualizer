@@ -53,11 +53,31 @@ impl WorksheetHandle {
         start_row: u32,
         start_col: u32,
         rows: &[Vec<LiteralValue>],
-    ) -> Result<(), crate::IoError> {
+    ) -> Result<crate::WriteRangeReport, crate::IoError> {
         self.wb
             .write()
             .map_err(|_| crate::IoError::Io(std::io::Error::other("lock")))?
             .set_values(&self.name, start_row, start_col, rows)
+    }
+    pub fn set_columns(
+        &self,
+        start_row: u32,
+        start_col: u32,
+        columns: &[crate::ColumnData<'_>],
+    ) -> Result<crate::WriteRangeReport, crate::IoError> {
+        self.wb
+            .write()
+            .map_err(|_| crate::IoError::Io(std::io::Error::other("lock")))?
+            .set_columns(&self.name, start_row, start_col, columns)
+    }
+    pub fn set_cells(
+        &self,
+        batch: &crate::CellBatch<'_>,
+    ) -> Result<crate::WriteRangeReport, crate::IoError> {
+        self.wb
+            .write()
+            .map_err(|_| crate::IoError::Io(std::io::Error::other("lock")))?
+            .set_cells(&self.name, batch)
     }
     pub fn set_formulas(
         &self,
@@ -70,11 +90,23 @@ impl WorksheetHandle {
             .map_err(|_| crate::IoError::Io(std::io::Error::other("lock")))?
             .set_formulas(&self.name, start_row, start_col, rows)
     }
+    /// See [`Workbook::read_range`](crate::Workbook::read_range): a rectangle
+    /// over the materialized-cell budget reads as a single `#NUM!` cell.
     pub fn read_range(&self, addr: &RangeAddress) -> Vec<Vec<LiteralValue>> {
         self.wb
             .read()
             .map(|w| w.read_range(addr))
             .unwrap_or_default()
+    }
+    /// See [`Workbook::try_read_range`](crate::Workbook::try_read_range).
+    pub fn try_read_range(
+        &self,
+        addr: &RangeAddress,
+    ) -> Result<Vec<Vec<LiteralValue>>, crate::IoError> {
+        self.wb
+            .read()
+            .map_err(|_| crate::IoError::Io(std::io::Error::other("lock")))?
+            .try_read_range(addr)
     }
     pub fn write_range(
         &self,

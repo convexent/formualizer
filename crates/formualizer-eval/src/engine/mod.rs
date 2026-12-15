@@ -3,16 +3,30 @@
 //! Provides incremental formula evaluation with dependency tracking.
 
 pub mod addr;
+/// Bounded relation facts for source publication policy, not all-read certification.
+#[doc(hidden)]
+pub mod affected_closure;
 pub mod arrow_ingest;
+/// The dependency authority's internals. Public only for the benchmark and
+/// probe binaries (`formualizer-bench-core`); not a stable API.
+#[doc(hidden)]
+pub mod authority;
 pub mod cancel;
+pub mod resumable;
+pub use resumable::{
+    EvaluationProgress, EvaluationStop, IncompleteEvaluation, RecalcJobError, RecalcJobOptions,
+    RecalcOutcome, SlowUnitKind, SlowUnitReport, StepDelta, StepPhase, StepProgress, StepReport,
+    StopReason,
+};
 pub(crate) mod convergence;
+pub(crate) mod derived_formats;
 pub mod effects;
 pub mod eval;
 pub mod eval_delta;
 pub mod formula_ingest;
 mod formula_source;
-pub(crate) mod fragmented_transaction;
 pub mod graph;
+pub(crate) mod idset;
 pub mod ingest;
 pub mod ingest_builder;
 pub(crate) mod ingest_pipeline;
@@ -24,6 +38,7 @@ pub mod lookup_index_cache;
 pub mod plan;
 #[cfg(test)]
 mod plan_legacy_tests;
+mod poison;
 pub mod range_view;
 pub(crate) mod refs;
 pub mod resource_ledger;
@@ -31,21 +46,35 @@ pub mod resource_observability;
 pub(crate) mod result_finalization;
 pub mod row_visibility;
 pub mod scheduler;
+pub(crate) mod shape_memo;
+mod source_family;
 pub mod spill;
 mod target_preparation;
+#[doc(hidden)]
+pub mod template;
 pub(crate) mod used_extent;
 pub mod vertex;
 pub mod virtual_deps;
 
 // New SoA modules
+/// Legacy dependency structures: a differential test oracle only (Program 1
+/// M5); the region-node authority (`authority`) is the runtime path.
+#[cfg(any(test, feature = "legacy_oracle"))]
 pub mod csr_edges;
 pub mod debug_views;
+/// Legacy dependency structures: a differential test oracle only (Program 1
+/// M5); the region-node authority (`authority`) is the runtime path.
+#[cfg(any(test, feature = "legacy_oracle"))]
 pub mod delta_edges;
 pub mod interval_tree;
 pub mod named_range;
 pub mod sheet_index;
 pub mod sheet_registry;
+/// Legacy dependency structures: a differential test oracle only (Program 1
+/// M5); the region-node authority (`authority`) is the runtime path.
+#[cfg(any(test, feature = "legacy_oracle"))]
 pub mod topo;
+pub(crate) mod trace;
 pub mod vertex_store;
 
 // Phase 1: Arena modules
@@ -60,14 +89,17 @@ mod tests;
 pub use arena::AstNodeId;
 pub use cancel::CancelToken;
 pub use eval::{
-    CycleTelemetry, Engine, EngineAction, EngineBaselineStats, EvalResult, RecalcPlan,
-    SourceFormulaIngress, TableMetadata, VirtualDepTelemetry,
+    BulkCellTag, BulkColumn, CellBatch, CycleTelemetry, Engine, EngineAction, EngineBaselineStats,
+    EvalResult, PackedColumnBlock, RecalcPlan, SourceFormulaIngress, TableMetadata,
+    VirtualDepTelemetry, WriteRangeReport,
 };
 pub use eval_delta::{
     DeltaMode, EvalDelta, EvalDeltaCompatibilityPolicy, EvalDeltaRecord, TARGET_EVAL_DELTA_VERSION,
     TargetEvalDelta,
 };
-pub use formula_ingest::{FormulaIngestBatch, FormulaIngestRecord, FormulaIngestReport};
+pub use formula_ingest::{
+    FormulaFamilyGrouper, FormulaIngestBatch, FormulaIngestRecord, FormulaIngestReport,
+};
 #[doc(hidden)]
 pub use formula_source::{
     DeferredFormulaPackage, DeferredFormulaReplay, DeferredReplayFormula,
@@ -80,10 +112,13 @@ pub use formula_source::{
     SourceFamilyMembers, SourceFormulaFamily, SourceFormulaOrder, SourceRect,
 };
 pub use journal::{ActionJournal, ArrowOp, ArrowUndoBatch, GraphUndoBatch};
+#[doc(hidden)]
+pub use source_family::{SourceFamilyCounters, SourceFamilyMode, source_family_process_totals};
 #[allow(deprecated)]
 pub use target_preparation::PrepareTargetsOptions;
 // Use SoA implementation
 pub use formualizer_common::{ResourceExhaustionDetail, ResourceExhaustionReason};
+pub use graph::FormulaView;
 pub use graph::snapshot::VertexSnapshot;
 pub use graph::{
     ChangeEvent, DependencyGraph, DependencyRef, GraphBaselineStats, OperationSummary, StripeKey,
@@ -108,7 +143,11 @@ pub use resource_observability::{
     FormulaPlaneTopologyRequestStats, FormulaPlaneTopologyStrategy,
 };
 pub use row_visibility::{RowVisibilitySource, VisibilityMaskMode};
-pub use scheduler::{Layer, Schedule, ScheduleUnit, Scheduler};
+/// Legacy's Tarjan/layer scheduler: a test oracle only (M5; the authority's
+/// planner builds every `Schedule`).
+#[cfg(any(test, feature = "legacy_oracle"))]
+pub use scheduler::Scheduler;
+pub use scheduler::{Layer, Schedule, ScheduleUnit};
 pub use target_preparation::{
     EvaluationTarget, OpaquePreparePolicy, OpaqueReason, PreparationOutcome, PreparationRevision,
     PrepareScope, PreparedTargetGraphReport, RequestId, TableSelection, TargetEvalOptions,
@@ -126,10 +165,7 @@ pub use graph::editor::change_log::{ChangeLog, ChangeLogger, NullChangeLogger};
 pub mod fp8_parity_test_support {
     use super::{Engine, EvalConfig};
     use crate::engine::arena::CanonicalLabels;
-    use crate::formula_plane::dependency_summary::summarize_canonical_template;
-    use crate::formula_plane::producer::SpanReadSummary;
-    use crate::formula_plane::runtime::{PlacementDomain, ResultRegion};
-    use crate::formula_plane::template_canonical::{
+    use crate::engine::template::canonical::{
         CanonicalRejectReason, CanonicalTemplateFlag, canonicalize_template,
     };
     use crate::reference::{CellRef, Coord};
@@ -268,41 +304,11 @@ pub mod fp8_parity_test_support {
                     old.dynamic, new.dep_plan.dynamic,
                     "dynamic flag differs for {formula} at {placement:?}"
                 );
-                let mut expected_labels = canonical_labels_from_old(&old.labels);
-                if old.dynamic {
-                    expected_labels.flags |= CanonicalLabels::FLAG_DYNAMIC;
-                }
-                assert_eq!(
-                    expected_labels.flags, new.labels.flags,
-                    "canonical label flags differ for {formula} at {placement:?}\nold={:?}\nnew={:#x}",
-                    old.labels.flags, new.labels.flags
-                );
-                assert_eq!(
-                    expected_labels.rejects, new.labels.rejects,
-                    "canonical label rejects differ for {formula} at {placement:?}\nold={:?}\nnew={:#x}",
-                    old.labels.reject_reasons, new.labels.rejects
-                );
-                // The passive summary oracle cannot resolve defined names, so
-                // a named formula that the ingest pipeline resolved to a
-                // concrete region is an intentional superset: old None / new
-                // Some is allowed exactly when the only blocking reason was a
-                // named reference.
-                let named_resolution_superset = old.summary_rejected_only_for_named_reference
-                    && old.read_summary_debug.is_none();
-                if !named_resolution_superset {
-                    assert_eq!(
-                        old.read_summary_debug,
-                        new.read_summary.as_ref().map(|s| format!("{s:?}")),
-                        "read summary differs for {formula} at {placement:?}"
-                    );
-                }
-                assert_eq!(new.formula_text.as_deref(), Some(formula));
-                assert_eq!(new.placement, placement);
                 Fp8ParityObservation {
                     formula: formula.to_string(),
                     placement,
                     old_payload: old.payload,
-                    new_hash: new.canonical_hash,
+                    new_hash: old.canonical_hash,
                 }
             }
             (Err(old), Err(new)) => {
@@ -330,14 +336,12 @@ pub mod fp8_parity_test_support {
     #[derive(Debug)]
     struct OldOutput {
         payload: String,
-        labels: crate::formula_plane::template_canonical::CanonicalTemplateLabels,
         direct_cells: Vec<CellRef>,
         range_deps: Vec<crate::reference::SharedRangeRef<'static>>,
         unresolved_names: Vec<String>,
         volatile: bool,
         dynamic: bool,
-        read_summary_debug: Option<String>,
-        summary_rejected_only_for_named_reference: bool,
+        canonical_hash: u64,
     }
 
     fn old_path<R: EvaluationContext>(
@@ -352,39 +356,30 @@ pub mod fp8_parity_test_support {
         let dynamic = engine.graph.is_ast_dynamic(ast);
         let template =
             canonicalize_template(ast, placement.coord.row() + 1, placement.coord.col() + 1);
-        let summary = summarize_canonical_template(&template);
-        let scalar_domain = PlacementDomain::row_run(
-            placement.sheet_id,
-            placement.coord.row(),
-            placement.coord.row(),
-            placement.coord.col(),
+        // The metadata oracle resolves strings through the arena, just as the
+        // former ingest producer did after storing the rewritten tree.
+        engine.intern_formula_ast(ast);
+        let metadata = engine.ingest_pipeline().parity_metadata(ast, placement);
+        let mut expected = canonical_labels_from_old(&template.labels);
+        if dynamic {
+            expected.flags |= CanonicalLabels::FLAG_DYNAMIC;
+        }
+        assert_eq!(
+            expected.flags, metadata.labels.flags,
+            "canonical flags for {ast:?}"
         );
-        let result_region = ResultRegion::scalar_cells(scalar_domain);
-        let read_summary = SpanReadSummary::from_formula_summary(
-            placement.sheet_id,
-            &result_region,
-            &summary,
-            engine.graph.sheet_reg(),
-        )
-        .ok();
-        let summary_rejected_only_for_named_reference = !summary.reject_reasons.is_empty()
-            && summary.reject_reasons.iter().all(|reason| {
-                matches!(
-                    reason,
-                    crate::formula_plane::dependency_summary::DependencyRejectReason
-                        ::NamedRangeUnsupported { .. }
-                )
-            });
+        assert_eq!(
+            expected.rejects, metadata.labels.rejects,
+            "canonical rejects for {ast:?}"
+        );
         Ok(OldOutput {
             payload: template.key.payload().to_string(),
-            labels: template.labels,
             direct_cells: sorted_cells(placeholders),
             range_deps: ranges,
             unresolved_names,
             volatile,
             dynamic,
-            read_summary_debug: read_summary.as_ref().map(|s| format!("{s:?}")),
-            summary_rejected_only_for_named_reference,
+            canonical_hash: metadata.canonical_hash,
         })
     }
 
@@ -395,7 +390,7 @@ pub mod fp8_parity_test_support {
     }
 
     fn canonical_labels_from_old(
-        old: &crate::formula_plane::template_canonical::CanonicalTemplateLabels,
+        old: &crate::engine::template::canonical::CanonicalTemplateLabels,
     ) -> CanonicalLabels {
         let mut labels = CanonicalLabels::default();
         for flag in &old.flags {
@@ -515,16 +510,123 @@ use formualizer_common::error::{ExcelError, ExcelErrorKind};
 use std::collections::HashMap;
 
 impl<R: EvaluationContext> Engine<R> {
+    ///
+    /// # Panics
+    /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn begin_bulk_ingest(&mut self) -> ingest_builder::BulkIngestBuilder<'_> {
+        self.assert_not_poisoned();
         ingest_builder::BulkIngestBuilder::new(&mut self.graph)
     }
 
+    ///
+    /// # Panics
+    /// See [Engine::is_poisoned] for the permanent poison refusal contract.
     pub fn intern_formula_ast(&mut self, ast: &formualizer_parse::parser::ASTNode) -> AstNodeId {
+        self.assert_not_poisoned();
         self.graph.store_ast(ast)
+    }
+
+    /// Stage one parsed formula at 1-based `(row, col)` of a bulk ingest
+    /// batch, with load-time family grouping (Program 2): when the formula
+    /// is exactly the formula above it (or to its left) in `grouper`'s
+    /// sheet relocated to this cell, the record references that family's
+    /// template and the formula is never interned; otherwise it is
+    /// interned as usual. Formulas of one sheet must be staged through one
+    /// grouper, in any order (only adjacent cells are compared). With
+    /// `EvalConfig::formula_compression` off every formula is interned.
+    ///
+    /// # Panics
+    /// See [Engine::is_poisoned] for the permanent poison refusal contract.
+    pub fn stage_formula_ast(
+        &mut self,
+        grouper: &mut FormulaFamilyGrouper,
+        row: u32,
+        col: u32,
+        ast: &formualizer_parse::parser::ASTNode,
+        formula_text: Option<std::sync::Arc<str>>,
+    ) -> FormulaIngestRecord {
+        self.assert_not_poisoned();
+        let (row0, col0) = (row.saturating_sub(1), col.saturating_sub(1));
+        if self.config.formula_compression
+            && let Some(family) = self.graph.group_formula_member(grouper, row0, col0, ast)
+        {
+            let record = FormulaIngestRecord::member(row, col, family.template, family.anchor);
+            grouper.members += 1;
+            grouper.counters.parsed_members += 1;
+            grouper.note(row0, col0, family);
+            return record;
+        }
+        let ast_id = self.intern_formula_ast(ast);
+        self.note_staged_formula(grouper, row, col, ast_id);
+        FormulaIngestRecord::new(row, col, ast_id, formula_text)
+    }
+
+    /// How this engine stages formula text that may be a relocated copy of
+    /// a formula already parsed (see [`SourceFamilyMode`]).
+    #[doc(hidden)]
+    pub fn source_family_mode(&self) -> SourceFamilyMode {
+        self.source_family_mode
+    }
+
+    #[doc(hidden)]
+    ///
+    /// # Panics
+    /// See [Engine::is_poisoned] for the permanent poison refusal contract.
+    pub fn set_source_family_mode(&mut self, mode: SourceFamilyMode) {
+        self.assert_not_poisoned();
+        self.source_family_mode = mode;
+    }
+
+    /// Load-time staging counters accumulated by this engine.
+    #[doc(hidden)]
+    pub fn source_family_counters(&self) -> SourceFamilyCounters {
+        self.source_family_counters
+    }
+
+    /// Fold a finished sheet's staging counters into this engine's (and
+    /// the process') totals, and reset them.
+    #[doc(hidden)]
+    ///
+    /// # Panics
+    /// See [Engine::is_poisoned] for the permanent poison refusal contract.
+    pub fn finish_family_grouper(&mut self, grouper: &mut FormulaFamilyGrouper) {
+        self.assert_not_poisoned();
+        let counters = std::mem::take(&mut grouper.counters);
+        counters.publish();
+        self.source_family_counters.accumulate(&counters);
+    }
+
+    /// Record a formula interned without [`Self::stage_formula_ast`] (for
+    /// example a parse-cache hit) as a family template candidate.
+    ///
+    /// # Panics
+    /// See [Engine::is_poisoned] for the permanent poison refusal contract.
+    pub fn note_staged_formula(
+        &mut self,
+        grouper: &mut FormulaFamilyGrouper,
+        row: u32,
+        col: u32,
+        ast_id: AstNodeId,
+    ) {
+        self.assert_not_poisoned();
+        let (row0, col0) = (row.saturating_sub(1), col.saturating_sub(1));
+        grouper.note(
+            row0,
+            col0,
+            formula_ingest::GroupedFamily {
+                template: ast_id,
+                anchor: (row0, col0),
+                rendered: None,
+                lexical: None,
+            },
+        );
     }
 }
 
-/// 🔮 Scalability Hook: Performance monitoring trait for calculation observability
+/// Scalability hook reserved for calculation observability.
+/// No engine registration or invocation path currently delivers these notifications.
+/// Future delivery must catch observer panics and drop that notification without
+/// affecting values, completeness diagnostics or engine poison.
 pub trait CalcObserver: Send + Sync {
     fn on_eval_start(&self, vertex_id: VertexId);
     fn on_eval_complete(&self, vertex_id: VertexId, duration: std::time::Duration);
@@ -645,13 +747,12 @@ pub struct FormulaParseDiagnostic {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FormulaPlaneMode {
-    /// Disable FormulaPlane promotion/evaluation. This is the stable default;
-    /// span evaluation is explicitly opt-in through configuration.
+    /// The default, and the only mode the engine acts on.
     #[default]
     Off,
+    /// Accepted and treated as `Off`.
     Shadow,
-    /// Experimental mode: accepted FormulaPlane spans are installed into
-    /// graph-owned authority and are not materialized as per-cell graph formulas.
+    /// Accepted and treated as `Off`: FormulaPlane spans were removed.
     AuthoritativeExperimental,
 }
 
@@ -673,7 +774,8 @@ pub struct WorkbookLoadLimits {
     pub max_sheet_cols: u32,
     /// Hard cap for the rectangular logical area a backend may materialize.
     pub max_sheet_logical_cells: u64,
-    /// Hard cap for formulas materialized by one FormulaPlane fallback.
+    /// Accepted and ignored: FormulaPlane spans, and their fallback
+    /// materialization, were removed.
     pub max_formula_plane_fallback_cells: u64,
     /// Sparse-sheet checks only trigger once a sheet reaches this many logical cells.
     pub sparse_sheet_cell_threshold: u64,
@@ -691,6 +793,12 @@ pub struct WorkbookLoadLimits {
     pub max_formula_spool_memory_bytes: u64,
     /// Whether formula replay data may use secure native temporary storage.
     pub formula_spool_disk_policy: FormulaSpoolDiskPolicy,
+    /// Most UTF-8 bytes of cell text one workbook load may store, summed over
+    /// every cell of every sheet. A shared string is charged once per cell
+    /// that refers to it, because that is how it is stored: a 51 KB XLSX with
+    /// one 1 MB string and 20,000 references to it is 20 GB of cell text.
+    /// Default 256 MiB.
+    pub max_text_bytes: u64,
 }
 
 impl Default for WorkbookLoadLimits {
@@ -712,6 +820,7 @@ impl Default for WorkbookLoadLimits {
             } else {
                 FormulaSpoolDiskPolicy::NativeSpill
             },
+            max_text_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -722,6 +831,42 @@ pub enum TemporalEgress {
     #[default]
     Native,
     Serial,
+}
+
+/// What preparing a formula does with a reference to a sheet or table that
+/// does not exist (#454, docs/preparation-error-policy.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreparationPolicy {
+    /// Preparation fails ("Sheet not found", "Undefined table"), as before
+    /// 0.10. Explicit opt-in.
+    Strict,
+    /// The default. The formula is accepted with the reference unbound (it
+    /// evaluates to an error) and re-binds when the sheet or table is added,
+    /// like an undefined name does under either policy.
+    #[default]
+    BestEffort,
+}
+
+/// How the engine combines floating-point numbers where the order of
+/// operations changes the result: the reductions behind `SUM`, `AVERAGE` and
+/// the criteria sums, and Excel's own numeric adjustments.
+///
+/// Every other behaviour is the same under every profile, and results under a
+/// profile are the same on every platform, CPU and thread count.
+///
+/// Only [`NumericProfile::ExcelCompatible`] exists today. The enum is
+/// `#[non_exhaustive]` so that a faster profile can be added without a breaking
+/// change: one that sums in a fixed, documented block order that can be split
+/// across cores and vector lanes, and therefore differs from Excel in the last
+/// bits of some results. Each such difference will be listed on that variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NumericProfile {
+    /// Excel's results, bit for bit where Excel's order is known: sums add
+    /// one value at a time into one running total, arguments left to right
+    /// and each range row by row. A single reduction runs on one core.
+    #[default]
+    ExcelCompatible,
 }
 
 /// Configuration for the evaluation engine
@@ -784,18 +929,23 @@ pub struct EvalConfig {
     pub stripe_height: u32,
     /// Width of stripe blocks for dense range indexing  
     pub stripe_width: u32,
-    /// Enable block stripes for dense ranges (vs row/column stripes only)
+    /// Enable block stripes for dense ranges (vs row/column stripes only).
+    /// Deprecated, ignored at runtime: range stripes exist only in
+    /// `legacy_oracle` builds (Program 1 M5).
     pub enable_block_stripes: bool,
 
     /// Spill behavior configuration (conflicts, bounds, buffering)
     pub spill: SpillConfig,
 
     /// Cycle handling configuration (detection mode + policy). Defaults to
-    /// `CycleDetection::Static` (today's stamp-every-static-SCC behavior);
-    /// `CycleDetection::Runtime` is opt-in (RFC #112).
+    /// `CycleDetection::Runtime` (RFC #112): only a live cycle gets the
+    /// policy verdict. `CycleDetection::Static` stamps every static SCC.
     pub cycle: CycleConfig,
 
-    /// Use dynamic topological ordering (Pearce-Kelly algorithm)
+    /// Use dynamic topological ordering (Pearce-Kelly algorithm).
+    /// Deprecated, ignored at runtime: the dependency authority's planner
+    /// orders evaluation; this and the `pk_*` / `max_layer_width` knobs
+    /// below affect only `legacy_oracle` builds (Program 1 M5).
     pub use_dynamic_topo: bool,
     /// Maximum nodes to visit before falling back to full rebuild
     pub pk_visit_budget: usize,
@@ -827,6 +977,12 @@ pub struct EvalConfig {
     /// estimated usage exceeds this cap.
     pub max_overlay_memory_bytes: Option<usize>,
 
+    /// Optional cap on retained changelog events and undo/redo history stacks.
+    ///
+    /// `None` keeps history unbounded; `Some(n)` retains at most `n` events/actions
+    /// using FIFO eviction.
+    pub max_changelog_events: Option<usize>,
+
     /// Workbook date system: Excel 1900 (default) or 1904.
     pub date_system: DateSystem,
 
@@ -840,25 +996,55 @@ pub struct EvalConfig {
     /// for on-demand graph construction during evaluation.
     pub defer_graph_building: bool,
 
+    /// Missing sheets and tables at preparation: bind later (default) or
+    /// fail. See [`PreparationPolicy`].
+    pub preparation_policy: PreparationPolicy,
+
     /// Enable virtual dependency convergence telemetry collection.
     ///
     /// When disabled, the engine avoids per-pass timing/edge-count bookkeeping.
     pub enable_virtual_dep_telemetry: bool,
 
-    /// FormulaPlane ingest/planning mode. Defaults to `Off`; span evaluation is
-    /// explicitly opt-in while `AuthoritativeExperimental` remains experimental.
-    /// `Shadow` may report candidate span opportunities but must still materialize
-    /// every formula via the legacy graph path.
+    /// FormulaPlane mode. Accepted and ignored: the dependency authority is the
+    /// only runtime path, so every formula is evaluated per cell whatever the
+    /// mode. `Engine::new` normalizes the stored value to `Off`.
     pub formula_plane_mode: FormulaPlaneMode,
-    /// Hard candidate bound for compiling mixed FormulaPlane topology.
+    /// Accepted and ignored (FormulaPlane mixed topology was removed).
     pub max_formula_plane_cache_candidates: usize,
-    /// Hard relationship bound for compiled mixed FormulaPlane topology.
+    /// Accepted and ignored (FormulaPlane mixed topology was removed).
     pub max_formula_plane_cache_edges: usize,
-    /// Hard byte estimate bound for compiled mixed FormulaPlane topology.
+    /// Accepted and ignored (FormulaPlane mixed topology was removed).
     pub max_formula_plane_cache_bytes: usize,
 
     /// Maximum bytes for the engine-side lookup-index cache.
     pub lookup_index_cache_max_bytes: usize,
+
+    /// Program 2 region-native execution: a family node's cells at one
+    /// schedule layer evaluate as one unit through the node's template.
+    /// `false` evaluates every formula cell on its own (the per-cell
+    /// oracle). Values are identical either way.
+    pub family_execution: bool,
+
+    /// Program 2 range kernels (tier 3) inside family execution: windowed
+    /// aggregates reduce each member's slice without per-call range
+    /// resolution. `false` keeps tier 1 for every run. Values are identical.
+    pub family_kernels: bool,
+
+    /// Program 2 elementwise lift (P2-M3) inside family execution: a run
+    /// whose template is operators over cell references and literals
+    /// evaluates column-wise instead of walking the template per member.
+    /// `false` keeps the per-member walk. Values are identical.
+    pub family_lift: bool,
+
+    /// Program 2 compression: after the dependency authority is built,
+    /// family members whose formula is their node's template relocated
+    /// store a reference to the template instead of their own AST, and
+    /// the formula arena drops the unreachable trees. Formulas read back
+    /// identically either way.
+    pub formula_compression: bool,
+
+    /// How floating-point reductions are ordered (see [`NumericProfile`]).
+    pub numeric_profile: NumericProfile,
 }
 
 impl Default for EvalConfig {
@@ -909,22 +1095,34 @@ impl Default for EvalConfig {
             delta_overlay_enabled: true,
             write_formula_overlay_enabled: true,
             max_overlay_memory_bytes: None,
+            max_changelog_events: None,
             date_system: DateSystem::Excel1900,
             temporal_egress: TemporalEgress::default(),
             formula_parse_policy: FormulaParsePolicy::Strict,
             defer_graph_building: false,
+            preparation_policy: PreparationPolicy::BestEffort,
             enable_virtual_dep_telemetry: false,
             formula_plane_mode: FormulaPlaneMode::Off,
             max_formula_plane_cache_candidates: 100_000,
             max_formula_plane_cache_edges: 100_000,
             max_formula_plane_cache_bytes: 64 * 1024 * 1024,
             lookup_index_cache_max_bytes: 64 * 1024 * 1024,
+            family_execution: true,
+            family_kernels: true,
+            family_lift: true,
+            formula_compression: true,
+            numeric_profile: NumericProfile::ExcelCompatible,
         }
     }
 }
 
 impl EvalConfig {
     #[inline]
+    pub fn with_preparation_policy(mut self, policy: PreparationPolicy) -> Self {
+        self.preparation_policy = policy;
+        self
+    }
+
     pub fn with_range_expansion_limit(mut self, limit: usize) -> Self {
         self.range_expansion_limit = limit;
         self
@@ -963,6 +1161,12 @@ impl EvalConfig {
     #[inline]
     pub fn with_delta_overlay(mut self, enable: bool) -> Self {
         self.delta_overlay_enabled = enable;
+        self
+    }
+
+    #[inline]
+    pub fn with_max_changelog_events(mut self, max: Option<usize>) -> Self {
+        self.max_changelog_events = max;
         self
     }
 
@@ -1102,13 +1306,13 @@ impl CycleConfig {
 /// How statically-cyclic SCCs are treated at evaluation time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CycleDetection {
-    /// Today's behavior: every static SCC is stamped `#CIRC!`. Compat escape
-    /// hatch; no live-edge machinery runs.
-    #[default]
+    /// Every static SCC is stamped `#CIRC!` without being evaluated, the
+    /// default before #570. Compat switch; no live-edge machinery runs.
     Static,
     /// Static SCCs are candidates; members are evaluated with live-edge
     /// recording and only *live* cycles get the policy verdict. Phantom
     /// (live-acyclic) SCCs produce ordinary values (discussion #99).
+    #[default]
     Runtime,
 }
 
@@ -1142,6 +1346,10 @@ impl CyclePolicy {
     pub const EXCEL_DEFAULT_MAX_ITERATIONS: u32 = 100;
     /// Excel's default maximum-change threshold.
     pub const EXCEL_DEFAULT_MAX_CHANGE: f64 = 0.001;
+    /// The most iterations Excel accepts (File > Options > Formulas >
+    /// Maximum Iterations). Loaders clamp a workbook's own `iterateCount` to
+    /// it; a host that builds a [`CycleConfig`] itself is not limited.
+    pub const EXCEL_MAX_ITERATIONS: u32 = 32_767;
 
     /// `Iterate` with Excel's defaults (100 iterations, 0.001 max change).
     pub fn iterate_excel_defaults() -> Self {

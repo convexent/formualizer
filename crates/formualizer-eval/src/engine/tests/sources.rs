@@ -804,3 +804,227 @@ fn invalidate_unknown_source_errors() {
         .expect_err("unknown source should error");
     assert_eq!(err.kind, ExcelErrorKind::Name);
 }
+
+/// An external-workbook range parses as one reference (it used to parse as an
+/// external cell, the `:` operator and a local cell on the formula's sheet).
+/// It binds to the source table named by its full text and carries no
+/// dependency on the local end corner.
+#[test]
+fn external_workbook_range_binds_as_one_source_table() {
+    const RAW: &str = "[16]jan94!$A$53:$IV$163";
+    let formula = format!("=SUM({RAW})");
+    let ast = formualizer_parse::parser::parse(&formula).unwrap();
+
+    // Unbound: assignment fails with #NAME?, as it did for the split form.
+    let mut unbound: Engine<_> = Engine::new(SourceCtx::default(), EvalConfig::default());
+    unbound.add_sheet("Sheet1").unwrap();
+    let err = unbound
+        .set_cell_formula("Sheet1", 1, 1, ast.clone())
+        .unwrap_err();
+    assert_eq!(err.kind, ExcelErrorKind::Name);
+
+    let ctx = SourceCtx::default();
+    ctx.set_table(
+        RAW,
+        Arc::new(MemTable {
+            headers: vec!["V".to_string()],
+            data: vec![
+                vec![LiteralValue::Number(2.0)],
+                vec![LiteralValue::Number(5.0)],
+            ],
+        }),
+    );
+    let mut engine: Engine<_> = Engine::new(ctx, EvalConfig::default());
+    engine.add_sheet("Sheet1").unwrap();
+    engine.define_source_table(RAW, Some(1)).unwrap();
+    engine.set_cell_formula("Sheet1", 1, 1, ast).unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(7.0))
+    );
+
+    // The local cell that used to be the parsed end corner is not a precedent.
+    engine
+        .set_cell_value("Sheet1", 163, 256, LiteralValue::Number(1000.0))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(7.0))
+    );
+}
+
+/// A range whose start endpoint is a complete cell was an external cell
+/// followed by a local name before the parser kept it whole, so unbound
+/// assignment failed with #NAME? whatever the end endpoint's shape.
+#[test]
+fn unbound_external_range_with_complete_start_fails_with_name_error() {
+    for formula in ["=SUM([1]S!A1:A)", "=SUM([1]S!A1:3)", "=SUM([1]S!$A$1:$B$4)"] {
+        let mut engine: Engine<_> = Engine::new(SourceCtx::default(), EvalConfig::default());
+        engine.add_sheet("Sheet1").unwrap();
+        let err = engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                1,
+                formualizer_parse::parser::parse(formula).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ExcelErrorKind::Name, "{formula}");
+    }
+}
+
+/// Whole-row/column external ranges loaded as two unresolved names before the
+/// parser kept them whole. They still load and evaluate to #REF! unbound.
+#[test]
+fn unbound_whole_column_external_range_keeps_legacy_ref_error() {
+    for formula in ["=SUM([33]Sheet1!$B:$B)", "=SUM([33]Sheet1!1:3)"] {
+        let mut engine: Engine<_> = Engine::new(SourceCtx::default(), EvalConfig::default());
+        engine.add_sheet("Sheet1").unwrap();
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                1,
+                formualizer_parse::parser::parse(formula).unwrap(),
+            )
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        match engine.get_cell_value("Sheet1", 1, 1) {
+            Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Ref, "{formula}"),
+            other => panic!("{formula}: expected #REF!, got {other:?}"),
+        }
+    }
+}
+
+/// An external range source `[1]Data!A1:B3` (a headerless data body) with
+/// rows `(10, 1)`, `(20, 2)`, `(30, 3)`.
+fn external_range_engine() -> (SourceCtx, Engine<SourceCtx>) {
+    let ctx = SourceCtx::default();
+    let rows: Vec<Vec<LiteralValue>> = (1..=3)
+        .map(|i| {
+            vec![
+                LiteralValue::Number(10.0 * i as f64),
+                LiteralValue::Number(i as f64),
+            ]
+        })
+        .collect();
+    for name in ["[1]Data!A1:B3", "[1]Data!$A$1:$A$3"] {
+        let data: Vec<Vec<LiteralValue>> = if name.contains("$A$3") {
+            (1..=3)
+                .map(|i| vec![LiteralValue::Number(10.0 * i as f64)])
+                .collect()
+        } else {
+            rows.clone()
+        };
+        ctx.set_table(
+            name,
+            Arc::new(MemTable {
+                headers: Vec::new(),
+                data,
+            }),
+        );
+    }
+    let mut engine: Engine<_> = Engine::new(ctx.clone(), EvalConfig::default());
+    engine.add_sheet("Sheet1").unwrap();
+    engine
+        .define_source_table("[1]Data!A1:B3", Some(1))
+        .unwrap();
+    engine
+        .define_source_table("[1]Data!$A$1:$A$3", Some(1))
+        .unwrap();
+    (ctx, engine)
+}
+
+#[test]
+fn index_over_an_external_source_indexes_its_values() {
+    let (_, mut engine) = external_range_engine();
+    for (col, formula) in [
+        (1, "=INDEX([1]Data!A1:B3,2,2)"),
+        (2, "=INDEX([1]Data!A1:B3,3,1)"),
+        (3, "=SUM(INDEX([1]Data!A1:B3,0,2))"),
+    ] {
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                1,
+                col,
+                formualizer_parse::parser::parse(formula).unwrap(),
+            )
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    let value = |col| engine.get_cell_value("Sheet1", 1, col);
+    assert_eq!(value(1), Some(LiteralValue::Number(2.0)));
+    assert_eq!(value(2), Some(LiteralValue::Number(30.0)));
+    assert_eq!(value(3), Some(LiteralValue::Number(6.0)));
+}
+
+#[test]
+fn implicit_intersection_of_an_external_range_uses_its_bounds() {
+    let (_, mut engine) = external_range_engine();
+    // Rows 1-4 of column E read the formula row of A1:A3; row 4 is outside.
+    for row in 1..=4 {
+        engine
+            .set_cell_formula(
+                "Sheet1",
+                row,
+                5,
+                formualizer_parse::parser::parse("=@[1]Data!$A$1:$A$3").unwrap(),
+            )
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    for (row, expected) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
+        assert_eq!(
+            engine.get_cell_value("Sheet1", row, 5),
+            Some(LiteralValue::Number(expected))
+        );
+    }
+    match engine.get_cell_value("Sheet1", 4, 5) {
+        Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Value),
+        other => panic!("expected #VALUE!, got {other:?}"),
+    }
+}
+
+#[test]
+fn name_holding_one_external_range_reads_the_source() {
+    let (_, mut engine) = external_range_engine();
+    engine
+        .define_name(
+            "Tbl",
+            NamedDefinition::Formula {
+                ast: formualizer_parse::parser::parse("=[1]Data!A1:B3").unwrap(),
+                dependencies: Vec::new(),
+                range_deps: Vec::new(),
+            },
+            NameScope::Workbook,
+        )
+        .unwrap();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            1,
+            1,
+            formualizer_parse::parser::parse("=VLOOKUP(20,Tbl,2,FALSE)").unwrap(),
+        )
+        .unwrap();
+    engine
+        .set_cell_formula(
+            "Sheet1",
+            1,
+            2,
+            formualizer_parse::parser::parse("=SUM(Tbl)").unwrap(),
+        )
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 1),
+        Some(LiteralValue::Number(2.0))
+    );
+    assert_eq!(
+        engine.get_cell_value("Sheet1", 1, 2),
+        Some(LiteralValue::Number(66.0))
+    );
+}

@@ -50,7 +50,10 @@ impl Hash for LiteralValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             LiteralValue::Int(i) => i.hash(state),
-            LiteralValue::Number(n) => n.to_bits().hash(state),
+            LiteralValue::Number(n) => {
+                let canonical = if *n == 0.0 { 0.0f64 } else { *n };
+                canonical.to_bits().hash(state);
+            }
             LiteralValue::Text(s) => s.hash(state),
             LiteralValue::Boolean(b) => b.hash(state),
             LiteralValue::Array(a) => a.hash(state),
@@ -93,6 +96,23 @@ pub enum ValueError {
 }
 
 impl LiteralValue {
+    /// The value a cell can store: a NaN or infinite `Number` becomes `#NUM!`
+    /// (no spreadsheet value is non-finite), anything else is unchanged. Every
+    /// write and load path uses this, so the check costs one `is_finite` per
+    /// number.
+    #[inline]
+    pub fn finite_or_num_error(self) -> Self {
+        match self {
+            LiteralValue::Number(n) if !n.is_finite() => Self::non_finite_number(),
+            other => other,
+        }
+    }
+
+    #[cold]
+    fn non_finite_number() -> Self {
+        LiteralValue::Error(ExcelError::new(crate::error::ExcelErrorKind::Num))
+    }
+
     /// Coerce
     pub fn coerce_to_single_value(&self) -> Result<LiteralValue, ValueError> {
         match self {
@@ -119,7 +139,7 @@ impl LiteralValue {
             LiteralValue::Date(d) => Some(crate::date_to_serial_for(system, d)),
             LiteralValue::DateTime(dt) => Some(crate::datetime_to_serial_for(system, dt)),
             LiteralValue::Time(t) => Some(crate::time_to_fraction(t)),
-            LiteralValue::Duration(d) => Some(d.num_seconds() as f64 / 86_400.0),
+            LiteralValue::Duration(d) => Some(crate::duration_to_days_fraction(d)),
             LiteralValue::Int(i) => Some(*i as f64),
             LiteralValue::Number(n) => Some(*n),
             LiteralValue::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),

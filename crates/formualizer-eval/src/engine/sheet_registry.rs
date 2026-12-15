@@ -4,14 +4,23 @@ use formualizer_common::{ExcelError, ExcelErrorKind};
 
 use crate::SheetId;
 use crate::reference::SharedSheetLocator;
+use rustc_hash::FxHashMap;
 
 #[derive(Default, Debug)]
 pub struct SheetRegistry {
+    revision: u64,
     id_by_name: HashMap<String, SheetId>,
     name_by_id: Vec<String>,
+    /// Live display names (original casing) to id: the allocation-free
+    /// fast path of [`Self::get_id`] (evaluation resolves sheets by the
+    /// display name on every reference).
+    by_display: FxHashMap<Box<str>, SheetId>,
 }
 
 impl SheetRegistry {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
     pub fn new() -> Self {
         SheetRegistry::default()
     }
@@ -24,9 +33,11 @@ impl SheetRegistry {
             return id;
         }
 
+        self.revision = self.revision.wrapping_add(1);
         let id = self.name_by_id.len() as SheetId;
         self.name_by_id.push(name.to_string());
         self.id_by_name.insert(key, id);
+        self.by_display.insert(name.into(), id);
         id
     }
 
@@ -39,6 +50,9 @@ impl SheetRegistry {
     }
 
     pub fn get_id(&self, name: &str) -> Option<SheetId> {
+        if let Some(&id) = self.by_display.get(name) {
+            return Some(id);
+        }
         // Case-insensitive (Excel): e.g. INDIRECT("Config!B8") must find the sheet named "CONFIG".
         self.id_by_name.get(&name.to_lowercase()).copied()
     }
@@ -108,6 +122,70 @@ impl SheetRegistry {
         Some(a.abs_diff(b) + 1)
     }
 
+    /// Expand a 3D reference in workbook order, preserving each area's coordinates.
+    pub(crate) fn reference_areas(
+        &self,
+        reference: &formualizer_parse::parser::ReferenceType,
+    ) -> Result<Vec<formualizer_parse::parser::ReferenceType>, ExcelError> {
+        use formualizer_parse::parser::ReferenceType;
+        let Some([first, last]) = crate::engine::refs::three_dimensional_sheets(reference) else {
+            return Ok(vec![reference.clone()]);
+        };
+        let id = |name: &str| {
+            self.get_id(name).ok_or_else(|| {
+                ExcelError::new(ExcelErrorKind::Ref)
+                    .with_message(format!("Sheet not found: {name}"))
+            })
+        };
+        let (first, last) = (id(first)?, id(last)?);
+        Ok((first.min(last)..=first.max(last))
+            .filter_map(|id| {
+                let name = self.name(id);
+                if name.is_empty() {
+                    return None;
+                }
+                let sheet = Some(name.to_owned());
+                Some(match reference {
+                    ReferenceType::Cell3D {
+                        row,
+                        col,
+                        row_abs,
+                        col_abs,
+                        ..
+                    } => ReferenceType::Cell {
+                        sheet,
+                        row: *row,
+                        col: *col,
+                        row_abs: *row_abs,
+                        col_abs: *col_abs,
+                    },
+                    ReferenceType::Range3D {
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        start_row_abs,
+                        start_col_abs,
+                        end_row_abs,
+                        end_col_abs,
+                        ..
+                    } => ReferenceType::Range {
+                        sheet,
+                        start_row: *start_row,
+                        start_col: *start_col,
+                        end_row: *end_row,
+                        end_col: *end_col,
+                        start_row_abs: *start_row_abs,
+                        start_col_abs: *start_col_abs,
+                        end_row_abs: *end_row_abs,
+                        end_col_abs: *end_col_abs,
+                    },
+                    _ => unreachable!("reference has sheet endpoints"),
+                })
+            })
+            .collect())
+    }
+
     /// Get all sheet IDs and names (excluding removed sheets)
     pub fn all_sheets(&self) -> Vec<(SheetId, String)> {
         self.name_by_id
@@ -137,8 +215,10 @@ impl SheetRegistry {
             return Ok(());
         }
 
+        self.revision = self.revision.wrapping_add(1);
         // Remove from id_by_name mapping (case-insensitive key)
         self.id_by_name.remove(&name.to_lowercase());
+        self.by_display.remove(name.as_str());
 
         // Mark as removed in name_by_id (we can't actually remove it to preserve IDs)
         self.name_by_id[id as usize] = String::new();
@@ -172,12 +252,15 @@ impl SheetRegistry {
                 .with_message(format!("Sheet name '{new_name}' already exists")));
         }
 
+        self.revision = self.revision.wrapping_add(1);
         // Remove old name mapping
         self.id_by_name.remove(&old_name.to_lowercase());
+        self.by_display.remove(old_name.as_str());
 
         // Update to new name
         self.name_by_id[id as usize] = new_name.to_string();
         self.id_by_name.insert(new_name.to_lowercase(), id);
+        self.by_display.insert(new_name.into(), id);
 
         Ok(())
     }

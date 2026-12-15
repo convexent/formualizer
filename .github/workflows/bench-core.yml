@@ -1,0 +1,89 @@
+name: Bench core
+
+# The main CI Rust job runs `cargo test --workspace --exclude
+# formualizer-bench-core`, so the benchmark/probe crate is not linted or tested
+# there. This workflow keeps its binaries compiling (clippy with the runner
+# feature) and runs the parity-harness smoke test.
+#
+# It replaces the former FormulaPlane parity gate. That gate compared the Off
+# and AuthoritativeExperimental FormulaPlane modes; since the dependency
+# authority became the only runtime path the mode is accepted and ignored, so
+# both sides ran the same engine. Value parity is covered by the program1-perf
+# corpus digests and the eval/workbook suites.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reuse-pr-checks:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/reuse-pr-checks.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    with:
+      workflow-file: bench-core.yml
+
+  bench-core:
+    needs: reuse-pr-checks
+    if: ${{ !cancelled() && needs.reuse-pr-checks.outputs.reuse != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      with:
+        toolchain: 1.100.0
+        components: clippy
+
+    - name: Cache Rust dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/bin/
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: ${{ runner.os }}-cargo-bench-core-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-bench-core-
+          ${{ runner.os }}-cargo-
+
+    - name: Clippy (formualizer-bench-core, runner feature)
+      run: >-
+        cargo clippy -p formualizer-bench-core
+        --features formualizer_runner --all-targets -- -D warnings
+
+    - name: Bench-core unit tests (moved formula-run scanner code)
+      run: >-
+        cargo test -p formualizer-bench-core
+        --features formualizer_runner --lib
+
+    - name: Parity harness smoke test
+      run: >-
+        cargo test -p formualizer-bench-core
+        --features formualizer_runner
+        --test parity_harness_smoke
+
+    - name: Record tested source tree
+      if: github.event_name == 'pull_request'
+      continue-on-error: true
+      uses: ./.github/actions/record-ci-tree

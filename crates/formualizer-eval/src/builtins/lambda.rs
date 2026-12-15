@@ -1,3 +1,5 @@
+mod higher_order;
+
 use crate::function::{FnCaps, Function};
 use crate::function_contract::{
     FunctionArgumentDependencyContract, FunctionArityRule, FunctionDependencyClass,
@@ -24,24 +26,44 @@ fn local_name_from_ast(node: &ASTNode) -> Result<String, ExcelError> {
     }
 }
 
-fn binding_from_calc_value(cv: CalcValue<'_>) -> LocalBinding {
-    match cv {
-        CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => LocalBinding::Value(v),
+/// Build the local binding for `cv`, keeping `reference` alongside the value
+/// when the bound expression was a spreadsheet reference.
+///
+/// The value carried is byte-for-byte what it was before the reference was
+/// preserved, so only the by-ref argument path sees any difference.
+///
+/// A range is copied into an array value, so it is held to the same
+/// `materialized_array_cells` budget as any other materialisation: a range
+/// over it binds `#NUM!` (which only surfaces if the name is used), and the
+/// copy stops with `Err(Cancelled)` when the request is cancelled or out of
+/// time.
+fn binding_from_calc_value(
+    cv: CalcValue<'_>,
+    reference: Option<ReferenceType>,
+) -> Result<LocalBinding, ExcelError> {
+    let with_reference = |value: LiteralValue| match reference {
+        Some(reference) => LocalBinding::ValueWithReference { value, reference },
+        None => LocalBinding::Value(value),
+    };
+    Ok(match cv {
+        CalcValue::Scalar(v) | CalcValue::AnnotatedScalar(v, _) => with_reference(v),
         CalcValue::Range(rv) => {
             let (rows, cols) = rv.dims();
             if rows == 1 && cols == 1 {
-                LocalBinding::Value(rv.get_cell(0, 0))
+                with_reference(rv.get_cell(0, 0))
+            } else if let Some(error) = rv.materialization_error() {
+                with_reference(LiteralValue::Error(error))
             } else {
                 let mut data = Vec::with_capacity(rows);
-                let _ = rv.for_each_row(&mut |row| {
+                rv.for_each_row(&mut |row| {
                     data.push(row.to_vec());
                     Ok(())
-                });
-                LocalBinding::Value(LiteralValue::Array(data))
+                })?;
+                with_reference(LiteralValue::Array(data))
             }
         }
         CalcValue::Callable(c) => LocalBinding::Callable(c),
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -164,8 +186,24 @@ impl Function for LetFn {
                 Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
             };
 
+            // This binding is now actually being evaluated, even if the body
+            // later leaves it unused. Inspect only its current lexical env;
+            // do not inspect later bindings, invoke callbacks, or infer intent
+            // from the legacy error/value returned by value_with_env.
+            if args[pair_idx + 1]
+                .function_value_reference_intent_in_env(&env)
+                .is_some()
+            {
+                _ctx.report_unavailable_operation(
+                    crate::operation_diagnostics::UnavailableOperation::UnverifiedFunctionMode {
+                        name: self.name().into(),
+                        mode: "function_reference_binding",
+                    },
+                );
+            }
+            let bound_reference = args[pair_idx + 1].bound_reference_in_env(&env);
             let bound = args[pair_idx + 1].value_with_env(env.clone())?;
-            env = env.with_binding(&name, binding_from_calc_value(bound));
+            env = env.with_binding(&name, binding_from_calc_value(bound, bound_reference)?);
         }
 
         args[args.len() - 1].value_with_env(env)
@@ -189,7 +227,20 @@ impl CustomCallable for LambdaClosure {
         interp: &crate::interpreter::Interpreter<'ctx>,
         args: &[LiteralValue],
     ) -> Result<CalcValue<'ctx>, ExcelError> {
-        if args.len() != self.arity() {
+        self.invoke_with_references(interp, args, &[])
+    }
+
+    fn invoke_with_references<'ctx>(
+        &self,
+        interp: &crate::interpreter::Interpreter<'ctx>,
+        args: &[LiteralValue],
+        references: &[Option<ReferenceType>],
+    ) -> Result<CalcValue<'ctx>, ExcelError> {
+        // An immediate call follows Excel's slot count, including any
+        // explicit empty slots. A call by local name can omit trailing slots.
+        if args.len() > self.arity()
+            || (args.len() < self.arity() && !interp.allows_missing_trailing_args())
+        {
             return Ok(CalcValue::Scalar(LiteralValue::Error(value_error(
                 format!(
                     "LAMBDA expected {} argument(s), got {}",
@@ -200,12 +251,32 @@ impl CustomCallable for LambdaClosure {
         }
 
         let mut env = self.captured_env.clone();
-        for (name, value) in self.params.iter().zip(args.iter()) {
-            env = env.with_binding(name, LocalBinding::Value(value.clone()));
+        for (idx, name) in self.params.iter().enumerate() {
+            let Some(value) = args.get(idx) else {
+                env = env.with_parameter(
+                    name,
+                    LocalBinding::Value(LiteralValue::Error(value_error(format!(
+                        "Missing LAMBDA argument: {name}"
+                    )))),
+                    true,
+                );
+                continue;
+            };
+            // A parameter written as a range keeps that range beside the value
+            // the caller already materialized, so a by-ref slot in the body
+            // sees the range rather than the lifted array.
+            let binding = match references.get(idx).and_then(Option::as_ref) {
+                Some(reference) => LocalBinding::ValueWithReference {
+                    value: value.clone(),
+                    reference: reference.clone(),
+                },
+                None => LocalBinding::Value(value.clone()),
+            };
+            env = env.with_parameter(name, binding, interp.is_call_argument_omitted(idx));
         }
 
         let scoped = interp.with_local_env(env);
-        scoped.evaluate_ast(&self.body)
+        scoped.evaluate_ast_uncached(&self.body)
     }
 }
 
@@ -219,13 +290,14 @@ pub struct LambdaFn;
 /// # Remarks
 /// - All arguments except the last are parameter names; the last argument is the body expression.
 /// - Parameter names must be unique (case-insensitive), or `#VALUE!` is returned.
-/// - Invocation arity must exactly match the declared parameter count.
+/// - Inline calls supply one slot per parameter. Use an empty slot to test omission with ISOMITTED.
+/// - Calls by local name can also omit trailing parameters.
 /// - Returning an uninvoked lambda as a final cell value yields a `#CALC!` in evaluation.
 ///
 /// # Examples
 ///
 /// ```yaml,sandbox
-/// title: "Inline lambda invocation"
+/// title: "Invoke a LAMBDA inline"
 /// formula: "=LAMBDA(x,x+1)(41)"
 /// expected: 42
 /// ```
@@ -249,11 +321,11 @@ pub struct LambdaFn;
 ///   - SUM
 /// faq:
 ///   - q: "Why does =LAMBDA(x,x+1) return #CALC! instead of a number?"
-///     a: "LAMBDA returns a callable value. In a cell result position, it must be invoked, for example =LAMBDA(x,x+1)(1)."
+///     a: "LAMBDA returns a callable value. Invoke it inline, as in =LAMBDA(x,x+1)(1), or bind it to a local name with LET."
 ///   - q: "Does a LAMBDA read outer LET variables at call time or definition time?"
 ///     a: "Definition time. The closure captures its lexical environment when created."
 ///   - q: "Can I call a LAMBDA with fewer or extra arguments?"
-///     a: "No. Invocation arity must match the declared parameter count exactly, or #VALUE! is returned."
+///     a: "Inline calls require one slot per parameter. Leave a slot empty to pass an omitted argument. Calls by local name also accept missing trailing slots. Extra arguments return #VALUE!."
 /// ```
 ///
 /// [formualizer-docgen:schema:start]
@@ -343,9 +415,75 @@ impl Function for LambdaFn {
     }
 }
 
+#[derive(Debug)]
+struct IsOmittedFn;
+
+/// Tests whether a LAMBDA parameter was omitted.
+///
+/// An empty slot is omitted. Explicit zero, empty text and blank cell
+/// references are supplied values.
+///
+/// ```yaml,sandbox
+/// formula: "=LAMBDA(x,y,ISOMITTED(y))(1,)"
+/// expected: true
+/// ```
+///
+/// [formualizer-docgen:schema:start]
+/// Name: ISOMITTED
+/// Type: IsOmittedFn
+/// Min args: 1
+/// Max args: 1
+/// Variadic: false
+/// Signature: ISOMITTED(arg1: any@scalar)
+/// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE, SHORT_CIRCUIT
+/// [formualizer-docgen:schema:end]
+impl Function for IsOmittedFn {
+    fn name(&self) -> &'static str {
+        "ISOMITTED"
+    }
+
+    fn caps(&self) -> FnCaps {
+        FnCaps::PURE | FnCaps::SHORT_CIRCUIT
+    }
+
+    fn min_args(&self) -> usize {
+        1
+    }
+
+    fn arg_schema(&self) -> &'static [crate::args::ArgSchema] {
+        static SCHEMA: std::sync::LazyLock<[crate::args::ArgSchema; 1]> =
+            std::sync::LazyLock::new(|| [crate::args::ArgSchema::any()]);
+        SCHEMA.as_slice()
+    }
+
+    fn dispatch<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        self.eval(args, ctx)
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Result<CalcValue<'b>, ExcelError> {
+        let [arg] = args else {
+            return Err(value_error("ISOMITTED expects one argument"));
+        };
+        Ok(CalcValue::Scalar(LiteralValue::Boolean(
+            arg.is_omitted_slot(),
+        )))
+    }
+}
+
 pub fn register_builtins() {
     crate::function_registry::register_builtin(Arc::new(LetFn));
     crate::function_registry::register_builtin(Arc::new(LambdaFn));
+    crate::function_registry::register_builtin(Arc::new(IsOmittedFn));
+    higher_order::register_builtins();
 }
 
 #[cfg(test)]

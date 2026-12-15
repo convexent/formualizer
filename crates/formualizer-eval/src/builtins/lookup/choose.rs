@@ -27,7 +27,7 @@ pub struct ChooseRowsFn;
 /// # Remarks
 /// - `index_num` is 1-based and is truncated to an integer.
 /// - Indexes less than 1 or greater than the number of choices return `#VALUE!`.
-/// - Errors in `index_num` are propagated.
+/// - Numeric text and booleans are converted to numbers. Errors in `index_num` propagate.
 /// - The selected argument is returned as-is, including non-text/non-numeric values.
 ///
 /// # Examples
@@ -61,7 +61,7 @@ pub struct ChooseRowsFn;
 /// Max args: 2
 /// Variadic: false
 /// Signature: CHOOSE(arg1: number@scalar, arg2: any@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberStrict,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=Some(1),default=false}
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=Some(1),default=false}
 /// Caps: PURE, LOOKUP, RETURNS_REFERENCE, SHORT_CIRCUIT
 /// [formualizer-docgen:schema:end]
 impl Function for ChooseFn {
@@ -85,16 +85,16 @@ impl Function for ChooseFn {
     func_caps!(PURE, LOOKUP, SHORT_CIRCUIT, RETURNS_REFERENCE, MAY_SPILL);
 
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                // index_num (strict numeric)
+                // index_num
                 ArgSchema {
                     kinds: smallvec::smallvec![ArgKind::Number],
                     required: true,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberStrict,
+                    coercion: CoercionPolicy::NumberLenientText,
                     max: None,
                     repeating: None,
                     default: None,
@@ -137,41 +137,11 @@ impl Function for ChooseFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if args.len() < 2 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
+        match choose_index(args) {
+            Ok(index) => args[index].value(),
+            Err(error) if !crate::traits::is_spreadsheet_error(&error) => Err(error),
+            Err(error) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error))),
         }
-
-        // Get index
-        let index_val = args[0].value()?.into_literal();
-        if let LiteralValue::Error(e) = index_val {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-        }
-
-        // NumberStrict index semantics (previously enforced by eager dispatch
-        // validation): only genuine numbers are accepted; numeric text,
-        // booleans, etc. yield #VALUE!.
-        let index = match index_val {
-            LiteralValue::Number(n) => n as i64,
-            LiteralValue::Int(i) => i,
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        };
-
-        // Check bounds
-        if index < 1 || index as usize > args.len() - 1 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
-
-        // Return the selected value (1-based indexing for the choice)
-        let selected_arg = &args[index as usize];
-        selected_arg.value()
     }
 }
 
@@ -179,30 +149,24 @@ fn resolve_choose_reference_or_value<'b>(
     args: &[ArgumentHandle<'_, 'b>],
     _ctx: &dyn FunctionContext<'b>,
 ) -> Result<FunctionResolution<'b>, ExcelError> {
-    let value_error = || {
-        FunctionResolution::Value(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new(ExcelErrorKind::Value),
-        )))
-    };
-    if args.len() < 2 {
-        return Ok(value_error());
+    match choose_index(args) {
+        Ok(index) => args[index].resolve_reference_or_value(),
+        Err(error) if !crate::traits::is_spreadsheet_error(&error) => Err(error),
+        Err(error) => Ok(FunctionResolution::Value(crate::traits::CalcValue::Scalar(
+            LiteralValue::Error(error),
+        ))),
     }
-    let index_value = args[0].value()?.into_literal();
-    let index = match index_value {
-        LiteralValue::Number(value) => value as i64,
-        LiteralValue::Int(value) => value,
-        LiteralValue::Error(error) => {
-            return Ok(FunctionResolution::Value(crate::traits::CalcValue::Scalar(
-                LiteralValue::Error(error),
-            )));
-        }
-        _ => return Ok(value_error()),
+}
+
+fn choose_index(args: &[ArgumentHandle<'_, '_>]) -> Result<usize, ExcelError> {
+    let [selector, _, ..] = args else {
+        return Err(ExcelError::new_value());
     };
-    if index < 1 || index as usize > args.len() - 1 {
-        return Ok(value_error());
+    let index = crate::coercion::to_number_lenient(&selector.value()?.into_literal())? as usize;
+    if !(1..args.len()).contains(&index) {
+        return Err(ExcelError::new_value());
     }
-    let selected = &args[index as usize];
-    selected.resolve_reference_or_value()
+    Ok(index)
 }
 
 /* ───────────────────────── CHOOSECOLS() / CHOOSEROWS() ───────────────────────── */
@@ -215,6 +179,9 @@ fn materialize_rows_2d<'b>(
         let mut rows: Vec<Vec<LiteralValue>> = Vec::new();
         let sheet = ctx.current_sheet();
         let rv = ctx.resolve_range_view(&r, sheet)?;
+        if let Some(error) = rv.materialization_error() {
+            return Err(error);
+        }
         rv.for_each_row(&mut |row| {
             rows.push(row.to_vec());
             Ok(())
@@ -297,8 +264,8 @@ impl Function for ChooseColsFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // array
                 ArgSchema {
@@ -376,11 +343,20 @@ impl Function for ChooseColsFn {
             }
             indices.push(adj as usize);
         }
+        // The cell budget does not bound text, and a repeated index copies a
+        // column again (`CHOOSECOLS(x,1,1,1)`): charge every copied element.
+        let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
         for r in 0..rows {
             let mut new_row = Vec::with_capacity(indices.len());
             for &c in &indices {
-                new_row.push(view.get_cell(r, c));
+                let value = view.get_cell(r, c);
+                if let Err(error) = text.charge(&value) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                }
+                new_row.push(value);
             }
             out.push(new_row);
         }
@@ -453,8 +429,8 @@ impl Function for ChooseRowsFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        use once_cell::sync::Lazy;
-        static SCHEMA: Lazy<Vec<ArgSchema>> = Lazy::new(|| {
+        use std::sync::LazyLock;
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
                 // array
                 ArgSchema {
@@ -532,11 +508,20 @@ impl Function for ChooseRowsFn {
             }
             indices.push(adj as usize);
         }
+        // The cell budget does not bound text, and a repeated index copies a
+        // row again (`CHOOSEROWS(x,1,1,1)`): charge every copied element.
+        let mut text = crate::engine::resource_ledger::ArrayTextMeter::new(
+            _ctx.materialized_array_text_bytes(),
+        );
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(indices.len());
         for &r in &indices {
             let mut row_vals = Vec::with_capacity(cols);
             for c in 0..cols {
-                row_vals.push(view.get_cell(r, c));
+                let value = view.get_cell(r, c);
+                if let Err(error) = text.charge(&value) {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)));
+                }
+                row_vals.push(value);
             }
             out.push(row_vals);
         }
@@ -733,8 +718,7 @@ mod tests {
             .dispatch(&args, &ctx.function_context(None))
             .unwrap()
             .into_literal();
-        // Current engine uses NumberStrict coercion for index: numeric text not accepted -> #VALUE!
-        assert!(matches!(result, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Value));
+        assert_eq!(result, LiteralValue::Text("B".into()));
     }
 
     #[test]

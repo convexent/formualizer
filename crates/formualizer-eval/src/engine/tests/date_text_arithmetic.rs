@@ -160,6 +160,13 @@ fn two_digit_year_window_honors_workbook_date_system_for_every_accepted_format()
 #[test]
 fn invalid_date_time_text_remains_value_error() {
     let cases = [
+        "=DATEVALUE(\"13/1/2003\")",
+        "=DATEVALUE(\"31/12/2003\")",
+        "=DATEVALUE(\"15/01/2003\")",
+        "=DATEVALUE(\"15/01/29\")",
+        "=DATEVALUE(\"15/01/30\")",
+        "=\"13/1/2003\"+0",
+        "=\"31/12/2003\"+0",
         "=\"2/30/03\"+0",
         "=\"abc\"+0",
         "=\"\"+0",
@@ -176,8 +183,28 @@ fn invalid_date_time_text_remains_value_error() {
             assert_expected(
                 system,
                 formula,
-                "oracle: lo-verified",
+                "fixed supported formats and US month-first dates",
                 Expected::Error(ExcelErrorKind::Value),
+            );
+        }
+    }
+}
+
+#[test]
+fn datevalue_accepts_month_first_iso_and_month_name_dates() {
+    for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+        let expected = LiteralValue::Date(NaiveDate::from_ymd_opt(2003, 1, 13).unwrap());
+        for text in [
+            "1/13/2003",
+            "2003-01-13",
+            "13-Jan-2003",
+            "Jan 13, 2003",
+            "13 January 2003",
+        ] {
+            assert_eq!(
+                eval_formula(system, &format!("=DATEVALUE(\"{text}\")")),
+                expected,
+                "{system:?}: {text}"
             );
         }
     }
@@ -242,22 +269,24 @@ fn date_typed_arithmetic_uses_the_1904_workbook_system() {
 
 #[test]
 fn known_comparison_and_criteria_divergences_remain_pinned() {
-    // Formualizer currently type-orders text below numbers here; LO returns FALSE.
-    // The comparison-coercion divergence is tracked separately from #289.
+    // Excel ranks types `number < text < boolean` in every relational
+    // operator and never coerces across a rank boundary, so a text operand is
+    // always greater than a numeric one and `"1/1/03"<37623` is FALSE, which
+    // is also what LO returns. (Derived from the rank; the measured anchor for
+    // numeric text is `"5"<4` = FALSE.)
     assert_expected(
         DateSystem::Excel1900,
         "=\"1/1/03\"<37623",
-        "oracle: lo-verified divergence",
-        Expected::Boolean(true),
+        "oracle: lo-verified",
+        Expected::Boolean(false),
     );
 
-    // Formualizer does not date-coerce COUNTIF criteria here; LO returns 1.
-    // The criteria-coercion divergence is tracked separately from #289.
+    // Date text in a criterion is the date's serial, as in Excel (and LO).
     assert_expected(
         DateSystem::Excel1900,
         "=COUNTIF({37622},\"1/1/03\")",
-        "oracle: lo-verified divergence",
-        Expected::Number(0.0),
+        "oracle: lo-verified; Excel corpus caches",
+        Expected::Number(1.0),
     );
 }
 
@@ -281,5 +310,18 @@ fn non_arithmetic_text_semantics_are_unchanged() {
         for (formula, expected) in cases {
             assert_expected(system, formula, "oracle: lo-verified", expected);
         }
+    }
+}
+
+#[test]
+fn iso_text_with_a_lowercase_t_is_a_date() {
+    // As with an uppercase `T` and as in Google Sheets (#576).
+    for formula in ["=\"1999-10-26t00:00\"+0", "=\"1999-10-26T00:00\"+0"] {
+        assert_expected(
+            DateSystem::Excel1900,
+            formula,
+            "oracle: google-sheets",
+            Expected::Number(36_459.0),
+        );
     }
 }

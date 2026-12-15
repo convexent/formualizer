@@ -5,6 +5,7 @@ on:
     branches: [ main, develop ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,18 +15,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  reuse-pr-checks:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/reuse-pr-checks.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    with:
+      workflow-file: wasm.yml
+
   test-wasm:
+    needs: reuse-pr-checks
+    if: ${{ !cancelled() && needs.reuse-pr-checks.outputs.reuse != 'true' }}
     name: test-wasm
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Keep the `-D warnings` default the previous setup-rust-toolchain action set.
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v5
 
       - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
-          toolchain: stable
-          target: wasm32-unknown-unknown
+          toolchain: 1.100.0
+          targets: wasm32-unknown-unknown
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -67,7 +83,7 @@ jobs:
       - name: Build portable wasm probe artifact
         run: |
           cargo build \
-            --manifest-path tools/wasm-portable-probe/Cargo.toml \
+            --manifest-path tests/wasm-portable-probe/Cargo.toml \
             --target wasm32-unknown-unknown \
             --release
 
@@ -75,7 +91,7 @@ jobs:
         run: |
           python3 scripts/check-wasm-artifact-imports.py \
             portable \
-            tools/wasm-portable-probe/target/wasm32-unknown-unknown/release/formualizer_wasm_portable_probe.wasm
+            tests/wasm-portable-probe/target/wasm32-unknown-unknown/release/formualizer_wasm_portable_probe.wasm
 
       - name: Check wasm-js facade
         run: |
@@ -111,9 +127,26 @@ jobs:
         working-directory: bindings/wasm
         run: wasm-pack test --node
 
+      - name: Test packed writes and real Arrow tables
+        working-directory: bindings/wasm
+        run: |
+          pnpm run test:bulk-ingest-conformance
+          pnpm run test:arrow-conformance
+
+      - name: Smoke test Arrow IPC feature
+        working-directory: bindings/wasm
+        run: |
+          wasm-pack build --target nodejs --out-dir pkg-node/arrow-ipc --release --no-opt --features arrow-ipc
+          pnpm run test:arrow-ipc
+
       - name: Upload WASM pkg
         uses: actions/upload-artifact@v4
         with:
           name: wasm-pkg
           path: bindings/wasm/pkg
           if-no-files-found: error
+
+      - name: Record tested source tree
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: ./.github/actions/record-ci-tree

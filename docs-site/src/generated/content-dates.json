@@ -1,0 +1,2214 @@
+{
+  "docs-site/content/docs/core-concepts/dependency-graph-and-recalc.mdx": {
+    "date": "2026-11-21",
+    "sha256": "8106ecb36fab93fdbf044f95c5164edfcf1e1c585b51496190ac84796e7c136b"
+  },
+  "docs-site/content/docs/core-concepts/index.mdx": {
+    "date": "2026-02-23",
+    "sha256": "afbed9dca771e68dbf8aad63db3c574699c2f7abaeef95d38752bfdda4db3b4a"
+  },
+  "docs-site/content/docs/core-concepts/meta.json": {
+    "date": "2026-10-03",
+    "sha256": "9342dd82d7a17c6605d9175e20fe0d258a1d02ddc2da7d84b486c83300f0b49a"
+  },
+  "docs-site/content/docs/core-concepts/named-ranges-and-tables.mdx": {
+    "date": "2026-10-03",
+    "sha256": "27fb54ecb9be396014803a9ac0d325eee610059f9390bf8d90fe640edb07ef23"
+  },
+  "docs-site/content/docs/core-concepts/parse-ast-evaluate-workbook.mdx": {
+    "date": "2026-02-23",
+    "sha256": "1ab24e8a7fdabac47f7a9ba689b784fbe2994c9f5cfcec1386e365c63e7c6b7b"
+  },
+  "docs-site/content/docs/core-concepts/spill-behavior.mdx": {
+    "date": "2026-10-03",
+    "sha256": "0f89ed2f38ef124e2d41aaba706cf34a6f53bd29a62e870b4caf3dd58095d6d7"
+  },
+  "docs-site/content/docs/core-concepts/values-coercion-and-errors.mdx": {
+    "date": "2026-02-23",
+    "sha256": "9eda2c0a118447aa0195b1c7219e3d0a65099e5d85a9abac140412782985d2e0"
+  },
+  "docs-site/content/docs/guides/circular-references-and-cycle-detection.mdx": {
+    "date": "2026-11-21",
+    "sha256": "d0d585ef936bf7a72b8b0efdea1262f63cb5ae88efd87b27ea686f13ea6e2a3e"
+  },
+  "docs-site/content/docs/guides/custom-functions-rust-python-js.mdx": {
+    "date": "2026-11-06",
+    "sha256": "494106bbcb70b88f6e27e2878eb42e6aa4f9080190fbaf56b1cb16368e85d3e4"
+  },
+  "docs-site/content/docs/guides/deterministic-testing.mdx": {
+    "date": "2026-02-23",
+    "sha256": "fb7c4c5428131eddb547ae1216b13eaca7d6fdbb821888302a59d2c32d0e0188"
+  },
+  "docs-site/content/docs/guides/index.mdx": {
+    "date": "2026-06-10",
+    "sha256": "6944d0db6419de2e596db8d47190e5fbeee3d24f54a973bd2f5ed9580e1296be"
+  },
+  "docs-site/content/docs/guides/interruptible-recalculation.mdx": {
+    "date": "2026-11-07",
+    "sha256": "c207f3da878d4cc0bbf6f5520893c2456326852671f917beb0637d7709ce07eb"
+  },
+  "docs-site/content/docs/guides/iterative-calculation.mdx": {
+    "date": "2026-12-01",
+    "sha256": "108c2e87fb56ca0109b588badacaaa6b71783d07de77470b7c34f67d5474d846"
+  },
+  "docs-site/content/docs/guides/large-workbook-performance.mdx": {
+    "date": "2026-12-01",
+    "sha256": "4895fb837ab47cff177b74d34ba616ec483051053cd72fdbd322410ff98cf529"
+  },
+  "docs-site/content/docs/guides/let-lambda-and-callables.mdx": {
+    "date": "2026-02-23",
+    "sha256": "5e0fa4c8d3929d46fd0d15d7c2087c10ab4fdeca9f19774b1c5e2aa69e765417"
+  },
+  "docs-site/content/docs/guides/meta.json": {
+    "date": "2026-11-04",
+    "sha256": "9fd9e79b9850a75951eba6f35a75fe5bbc12f4fa860ac14df37adcce8c36d0ce"
+  },
+  "docs-site/content/docs/guides/wasm-plugins-inspect-attach-bind.mdx": {
+    "date": "2026-02-23",
+    "sha256": "a1c81f4e77b06b435252911dc5b8d1e6042a2cd0f5d25931509b64e63d6e1fc1"
+  },
+  "docs-site/content/docs/guides/workbook-edits-and-batching.mdx": {
+    "date": "2026-11-28",
+    "sha256": "52c2611cb2cc7b1ad9d1f4bb64d3ece8e895b75298ffa2145a359fa1cf1b80e6"
+  },
+  "docs-site/content/docs/index.mdx": {
+    "date": "2026-02-23",
+    "sha256": "0e0c526b0bd052816a28498e64c04de90400be9e5a3fd7cd9f92bb3559b28776"
+  },
+  "docs-site/content/docs/introduction/architecture-at-a-glance.mdx": {
+    "date": "2026-02-22",
+    "sha256": "69f65f6afbc66d82139d03ce22c91ac54f0b045c4eed571e46413e968150d539"
+  },
+  "docs-site/content/docs/introduction/index.mdx": {
+    "date": "2026-02-22",
+    "sha256": "f42c75e5283138fe2b9ba568b43b147cf52d01717c04cc54aa9a5ac9ead687f1"
+  },
+  "docs-site/content/docs/introduction/meta.json": {
+    "date": "2026-02-22",
+    "sha256": "0a212dbd56bd9d3b7496d8e55e8f54d4b3385aa33f11f6a33290a976f844774e"
+  },
+  "docs-site/content/docs/introduction/versioning-and-stability.mdx": {
+    "date": "2026-11-28",
+    "sha256": "286483f8ef25d9ad9b73cf9254302306a07b64299a9183d1cbe8900432a703bc"
+  },
+  "docs-site/content/docs/introduction/what-is-formualizer.mdx": {
+    "date": "2026-02-22",
+    "sha256": "70d59ae4f8d9575025d02a0a4ed67070db95576c662a685415f22f4bfe367879"
+  },
+  "docs-site/content/docs/introduction/why-formualizer.mdx": {
+    "date": "2026-02-22",
+    "sha256": "6eaa328290056f66fec9da084ac2dda5901d9d11deb1f38f77fa72d25c26be76"
+  },
+  "docs-site/content/docs/meta.json": {
+    "date": "2026-10-03",
+    "sha256": "4566252b71186fba2c75679315cc0fd2aa08ec43c78c3100bdd84cee9799bcc3"
+  },
+  "docs-site/content/docs/playground/formula-sandbox.mdx": {
+    "date": "2026-02-22",
+    "sha256": "4125e9b0ca33e99de209726019b6de9af884e11b22f98075e826c18ffddb2f08"
+  },
+  "docs-site/content/docs/playground/index.mdx": {
+    "date": "2026-02-22",
+    "sha256": "93dbb01e4b8a122b80c95c0f7019962f9762c3b253ef87f3523b3a019c8a1dba"
+  },
+  "docs-site/content/docs/playground/meta.json": {
+    "date": "2026-02-22",
+    "sha256": "357974da1221dd6539048718fed0226a7807ba3d52f3b61be6bda10846849963"
+  },
+  "docs-site/content/docs/playground/mini-grid-sandbox.mdx": {
+    "date": "2026-02-23",
+    "sha256": "fce3fd5b12fef8cd27621f9c7e0ffb5bf026146b6772b3196c1bf2eb6f5b22bc"
+  },
+  "docs-site/content/docs/playground/parser-ast-inspector.mdx": {
+    "date": "2026-02-22",
+    "sha256": "6eec1bdb835aab2f543208e7f485800d3a67bc3704b9b00039c89479545d5df5"
+  },
+  "docs-site/content/docs/quickstarts/first-workbook-in-5-minutes.mdx": {
+    "date": "2026-11-28",
+    "sha256": "10d703f43eb8956dfb0aaf9a20bece0aa51d929d570ac0df5ffa7dcd3788272e"
+  },
+  "docs-site/content/docs/quickstarts/index.mdx": {
+    "date": "2026-10-04",
+    "sha256": "8fe5dec8174839a0eb3d063499f96d07d89da3135d75e95dd9092bede0955863"
+  },
+  "docs-site/content/docs/quickstarts/js-wasm-quickstart.mdx": {
+    "date": "2026-11-28",
+    "sha256": "1cbe00a5d02ac36ae861be1140e5d7356d07f77969ec1863eb381713d2e41616"
+  },
+  "docs-site/content/docs/quickstarts/meta.json": {
+    "date": "2026-04-16",
+    "sha256": "99bf5697bd241ce209384834dc43ba7ddb9396482fca8415b0c46a843dc78427"
+  },
+  "docs-site/content/docs/quickstarts/pyodide-quickstart.mdx": {
+    "date": "2026-11-28",
+    "sha256": "6fe707db6c9c8a7798b90e23a9a110db828c17ebedaf82d5564bd47d70826435"
+  },
+  "docs-site/content/docs/quickstarts/python-quickstart.mdx": {
+    "date": "2026-11-28",
+    "sha256": "4b566abfe04fdd0c6b181dba2113cb2ac7dfa93c7e9873ec72f418ecdfeada0f"
+  },
+  "docs-site/content/docs/quickstarts/rust-quickstart.mdx": {
+    "date": "2026-11-28",
+    "sha256": "dcb2a13fadc98e6a06742d53ea52049a11c0d62e15738c06e28b1ba6dab4463f"
+  },
+  "docs-site/content/docs/recalc-cli/agent-skill.mdx": {
+    "date": "2026-10-03",
+    "sha256": "22021835f909e5ca99b29c0230506c1eb5822aad7791f7aa035d126ff942f6d6"
+  },
+  "docs-site/content/docs/recalc-cli/agent-workflow.mdx": {
+    "date": "2026-10-04",
+    "sha256": "9cbc2c4081f2feb08d3aebfb822a7ca8105189be4524628ac395c45ae7ee586a"
+  },
+  "docs-site/content/docs/recalc-cli/cli-reference.mdx": {
+    "date": "2026-10-09",
+    "sha256": "ff5a84ece98c76abc4e066613e6900ce302e817b21056bcc6e6882510b6ae755"
+  },
+  "docs-site/content/docs/recalc-cli/index.mdx": {
+    "date": "2026-10-07",
+    "sha256": "cebd1e7219ea05036b62a36679e8a05097ad0d717453e810786940c57aa43e65"
+  },
+  "docs-site/content/docs/recalc-cli/meta.json": {
+    "date": "2026-10-03",
+    "sha256": "70d2a75ec1fa12fcb151b45d8f42624c2aa9a2ff3271323f7cf1b58dcad48a7d"
+  },
+  "docs-site/content/docs/recalc-cli/supported-and-refused.mdx": {
+    "date": "2026-10-09",
+    "sha256": "079abcdc479af864c73325296229a0a1b9e1d3ec3c4cdce91681571b7ec6da5c"
+  },
+  "docs-site/content/docs/reference/cycle-config.mdx": {
+    "date": "2026-12-01",
+    "sha256": "d7f6a5a58853d45b9fa01afac3f897c00c34905153ee59a726090cfdd24b4fbd"
+  },
+  "docs-site/content/docs/reference/errors-and-types.mdx": {
+    "date": "2026-02-23",
+    "sha256": "456e5388dd42ea13517efb497f2533e0a45ee7d7e3ca4df215cc42598c576834"
+  },
+  "docs-site/content/docs/reference/functions/a-z.mdx": {
+    "date": "2026-11-29",
+    "sha256": "740f9bf169599ef92533538c09ef099b71d3f7e41bb4781b514111ec944db67f"
+  },
+  "docs-site/content/docs/reference/functions/database/daverage.mdx": {
+    "date": "2026-12-10",
+    "sha256": "154c8d7fcee8fb5a7182cc21057ef1e2273c815851c50242a9b34bef150bd297"
+  },
+  "docs-site/content/docs/reference/functions/database/dcount.mdx": {
+    "date": "2026-12-10",
+    "sha256": "52f56a4f21f98670ae02549ac885ad98ba92fbe4d9d9b14a24778aad5b5bcdf8"
+  },
+  "docs-site/content/docs/reference/functions/database/dcounta.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3b45f7555165260f74d98f766b6d35e93f95a523a8dcff9eeabdd32373908ae8"
+  },
+  "docs-site/content/docs/reference/functions/database/dget.mdx": {
+    "date": "2026-12-10",
+    "sha256": "dbfb38b7e6a0a5963d0a0157ce6c9aa55ff256b1d31bd7e4b9ce115191694176"
+  },
+  "docs-site/content/docs/reference/functions/database/dmax.mdx": {
+    "date": "2026-12-10",
+    "sha256": "22722b367655bb931fe15f975570f33ebc96bc3215c32dc06b4557efb255310d"
+  },
+  "docs-site/content/docs/reference/functions/database/dmin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e87f634d695812dd8d3a2be0760228705abf6b40ec36cb53a6abef738dc4982a"
+  },
+  "docs-site/content/docs/reference/functions/database/dproduct.mdx": {
+    "date": "2026-12-10",
+    "sha256": "51decaa66e333050cb49bc6b794f34541b7cecf3a4471702cc0d306ba836e105"
+  },
+  "docs-site/content/docs/reference/functions/database/dstdev.mdx": {
+    "date": "2026-12-10",
+    "sha256": "92a473e4b92fda8b7a979dd6a174e09e6ed89cc75f3f53a83fed29d21475902e"
+  },
+  "docs-site/content/docs/reference/functions/database/dstdevp.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9512f080da1080b8cf1edb9eeaaa57c065db86d2b29da8ef658d3e1817978cd1"
+  },
+  "docs-site/content/docs/reference/functions/database/dsum.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1eff3229d15b7037022c954387fa8b871e5cd8fef9b6d29f3c0cb660220227df"
+  },
+  "docs-site/content/docs/reference/functions/database/dvar.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c0472c0b54766456db1dccf75b76f8d9988b27e653bc3f6acbfa917fea511a0b"
+  },
+  "docs-site/content/docs/reference/functions/database/dvarp.mdx": {
+    "date": "2026-12-10",
+    "sha256": "441434c02835b5f2b14c5141f6f2d2b54e18df7a8cfa2babb562a92a94824e62"
+  },
+  "docs-site/content/docs/reference/functions/database/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "0e34ec5becb53687848ea592f4095482bcd41eb3c613b2b8b5b2459ea633a3db"
+  },
+  "docs-site/content/docs/reference/functions/database/meta.json": {
+    "date": "2026-02-22",
+    "sha256": "df578baaebfad385ecdac104fe5a4ae99173726178a8555271be4aa07b0bb2a6"
+  },
+  "docs-site/content/docs/reference/functions/datetime/date.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e0f49dab2aadbcfbcf74333fb15788309e4d04d543a1761b0003c319811108bf"
+  },
+  "docs-site/content/docs/reference/functions/datetime/datedif.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9637cdbc3dddb258c5eeee5c26fed24a70ffde6e12c495cca5c891ad8c2bba26"
+  },
+  "docs-site/content/docs/reference/functions/datetime/datevalue.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7545f83a167855dcaf5886d74bd51e01d7590eda92ccee70d1643c6e17d36a08"
+  },
+  "docs-site/content/docs/reference/functions/datetime/day.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2f8d21aef37361b2418116939852c518c9f38a8c4f420760d78791474711bdfc"
+  },
+  "docs-site/content/docs/reference/functions/datetime/days.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bd045761d562ebccfcdb7e5e53200a56fab54c73740af5baff69763ea4a2bd8b"
+  },
+  "docs-site/content/docs/reference/functions/datetime/days360.mdx": {
+    "date": "2026-12-10",
+    "sha256": "35340d154d8b39abd9d2a784183ec1ad4903783de21c558249af7736acb50b48"
+  },
+  "docs-site/content/docs/reference/functions/datetime/edate.mdx": {
+    "date": "2026-12-10",
+    "sha256": "540731cc213ab556eeb7409f0884c1acdd75375a975ce57d944f94f0aae99453"
+  },
+  "docs-site/content/docs/reference/functions/datetime/eomonth.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4c0867009d871243e045cf91a9ce797b338846516b15fbd1fb0e1e88f1dfed4d"
+  },
+  "docs-site/content/docs/reference/functions/datetime/hour.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c9ea2b92c5eede2a408d251e8f93badd2027e731701f8e77ac142ab224e351a9"
+  },
+  "docs-site/content/docs/reference/functions/datetime/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "10586e495ab98a9d0db53de2ad1e55f16033ecc6845945cde249cf808321e6d5"
+  },
+  "docs-site/content/docs/reference/functions/datetime/isoweeknum.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9bc403e06af0d6cc760f0fd83c4d3776eb2c8130f50356a517d256407e252ec9"
+  },
+  "docs-site/content/docs/reference/functions/datetime/meta.json": {
+    "date": "2026-03-24",
+    "sha256": "5fb581d43e356ad729e4ae0e2f19d5fbb8ed1a9a774230567064440051c79d37"
+  },
+  "docs-site/content/docs/reference/functions/datetime/minute.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1b94bda1b073f8edfa4a8500c5c15c50a19ef8b1fd88cf6771ee577c6a9d44bc"
+  },
+  "docs-site/content/docs/reference/functions/datetime/month.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2c46b9cb3491d9bbc41ef5423ea491f7454e4f3a27728ec1a8bf52f495fbc374"
+  },
+  "docs-site/content/docs/reference/functions/datetime/networkdays-intl.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5fc352b440fe7c527224093734962b502d7e9dcb0029154285722820614bde9c"
+  },
+  "docs-site/content/docs/reference/functions/datetime/networkdays.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0ac83cb81fca811077f721afe28b481995bf07aa0ebd7fa49cebdbcfe3e7762a"
+  },
+  "docs-site/content/docs/reference/functions/datetime/now.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a255fa211ec20fcc1d2b08b4e99b827e3fc5f2cb43c4693fc9facdd27cd50aca"
+  },
+  "docs-site/content/docs/reference/functions/datetime/second.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4b7f3980cd689f70caaab19ab96431de795086d688e8680654c036791c223bd5"
+  },
+  "docs-site/content/docs/reference/functions/datetime/time.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e27a20d94e2bb190687ebddef710e2b20378519cce3dabaf57403d7a791149b0"
+  },
+  "docs-site/content/docs/reference/functions/datetime/timevalue.mdx": {
+    "date": "2026-12-10",
+    "sha256": "51176f680ba17ddd9ac974b9976653d9c63ca599ec6db696569ec7f7d46f2a27"
+  },
+  "docs-site/content/docs/reference/functions/datetime/today.mdx": {
+    "date": "2026-12-10",
+    "sha256": "52f5dbc64a0ed1b1451b3c01183ac1f31686c2bf62e66bedd9f02e335131a28f"
+  },
+  "docs-site/content/docs/reference/functions/datetime/weekday.mdx": {
+    "date": "2026-12-10",
+    "sha256": "577c548acc016ca11747bd8f12ba63c3ed2ee478a6433ac49522f895b2692ba4"
+  },
+  "docs-site/content/docs/reference/functions/datetime/weeknum.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fac2968a26e5565522fdd188f0f961e46d63d7b02aaf31898c5765ff0bd64644"
+  },
+  "docs-site/content/docs/reference/functions/datetime/workday-intl.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e4fd425feb1fca7f20b5419029fea319ad67922ed84f040ce642978e85fdacca"
+  },
+  "docs-site/content/docs/reference/functions/datetime/workday.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e924049849302e4603528bd3c3a3297d262e814b5dedfedcd99bbb04b606c1cb"
+  },
+  "docs-site/content/docs/reference/functions/datetime/year.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4924a98d4c4d5742adb1133eeb78509937a388ddff74a0035cff6b35a9f46e0f"
+  },
+  "docs-site/content/docs/reference/functions/datetime/yearfrac.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ca5bbc73582c4cd844b9932df6dc81ef2ba50c97802b0821ffd91f2a95c2c67c"
+  },
+  "docs-site/content/docs/reference/functions/engineering/besseli.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4bf9a6c07b2a7fd1a66028c3c9cbdbb9eeee56509b022480b2bc71b000330a2b"
+  },
+  "docs-site/content/docs/reference/functions/engineering/besselj.mdx": {
+    "date": "2026-12-10",
+    "sha256": "eb27f32af6aeae6fb85ce61569bd1dbf9f14356527710717a707d6d6cc93ad5e"
+  },
+  "docs-site/content/docs/reference/functions/engineering/besselk.mdx": {
+    "date": "2026-12-10",
+    "sha256": "528109053fb858c308e4574526cde6455ac593fbdd678c4a91327228d3fc0a23"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bessely.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d3744147c370489cd60264d4707c1616bb8f86c0b2f45b3ce8f3cc0fe61badfd"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bin2dec.mdx": {
+    "date": "2026-12-10",
+    "sha256": "057ef7ffcf69ad50bd50390b30d7cf85094629d1b9956de29ce1b580100f9181"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bin2hex.mdx": {
+    "date": "2026-12-10",
+    "sha256": "227a72d50126a19e03e9892db2117a71b79f964d9a5ee843508c7f0ab4eaf1d8"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bin2oct.mdx": {
+    "date": "2026-12-10",
+    "sha256": "995a92edc4f7e8bae42bb042d139fb8262d6818b9d382712fb128c89e920ee79"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bitand.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a427e1db3c2128a98b023724204dffd4b780458243839bf7ff9d863b1b683fa7"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bitlshift.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bfdce5dba6bb50eef95525e6a20b9cf8a98a8e73372bc72e32ff9029229f83bc"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bitor.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8900e59b0a3f4a0bdc4e47c78d2e64edc0ab2bd1f07344147154f5d80c086adc"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bitrshift.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4e382a76a2b35c2e114d9427b8fdbce12400d90b4eef49a5e23d9d54a39fb81e"
+  },
+  "docs-site/content/docs/reference/functions/engineering/bitxor.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4c6d95e30141500b9de3fcd9fa184d1d3b9c1659c3139ad3a22e1c87751a4fb2"
+  },
+  "docs-site/content/docs/reference/functions/engineering/complex.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8c245240a78c7991acd746c58fa393b2f62a1ea9b29195009a13e53cdf8eb051"
+  },
+  "docs-site/content/docs/reference/functions/engineering/convert.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fbb1f7bfdacdf65405d2e804f2fb25263e00aaa9654b0f4cf7bfc47f1bdda639"
+  },
+  "docs-site/content/docs/reference/functions/engineering/dec2bin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "dda2c3d33120b263c2a03fd599c3c64b1a62d7e4964c1f2862f839e8d7f343aa"
+  },
+  "docs-site/content/docs/reference/functions/engineering/dec2hex.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9d402f179478d5b497dfd863ecdff52d0761a0e56c96b0b82c6b38416182b886"
+  },
+  "docs-site/content/docs/reference/functions/engineering/dec2oct.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ec1a0905bf76d5f474d7e94f9cdbb97a85abbcb69bebfcbaed70e90c4d9728d1"
+  },
+  "docs-site/content/docs/reference/functions/engineering/delta.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0c28efc3b9c194fdf7f6fb07b3a17d416fabcdc0552f64bdd32ce080cf20cb02"
+  },
+  "docs-site/content/docs/reference/functions/engineering/erf-precise.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3937efccc866dde9fd4dc4bf42e4d64009bd6b513dd4c26261f68bd2b06027ce"
+  },
+  "docs-site/content/docs/reference/functions/engineering/erf.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8b987fb706e7016b8e5db5ba49b970a7ccb02663e16d0403a7bc2238b7d4eea8"
+  },
+  "docs-site/content/docs/reference/functions/engineering/erfc-precise.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6f8f24ad70dd602b9adfced70eb3f9e76ba03125740b5bc9983f7045b23c3308"
+  },
+  "docs-site/content/docs/reference/functions/engineering/erfc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "caa28c78a55bd47d723189fb80887aa6dc34ffb83e81157d5ca5987f1e9ae08c"
+  },
+  "docs-site/content/docs/reference/functions/engineering/gestep.mdx": {
+    "date": "2026-12-10",
+    "sha256": "70f4881debff438020483ef0bae2eb86d22a7269967cb8db72c5ef2004d55a15"
+  },
+  "docs-site/content/docs/reference/functions/engineering/hex2bin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b03216e57791bb40dddf6caf1d51286c8b9ecbd3bafd7cca9177aa324d47a586"
+  },
+  "docs-site/content/docs/reference/functions/engineering/hex2dec.mdx": {
+    "date": "2026-12-10",
+    "sha256": "aca64166dea8e283ec6f29ee7b2be0be1fe98801984c3ad6d2b6ea04cc7d6aa4"
+  },
+  "docs-site/content/docs/reference/functions/engineering/hex2oct.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1ca521869cea172cf7c13fbb32ceb5f5b8ffca57d44300400341b3de9e84be85"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imabs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "308056eb45430d0725d8abc0c0fadfe059200b4d46aa27a56fe1af2ee0a7d63f"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imaginary.mdx": {
+    "date": "2026-12-10",
+    "sha256": "873babf9378d49cb51eeb5eb73b385267d3dd25b633036dff870f252bc9ffc09"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imargument.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b05c45b039ccc5fea66ddfcef2d336eff995818ee7d7e736334e45dafd681229"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imconjugate.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d0110c5fedbab872fd8adb67dcbfbe6d5c495ad47e78cc4438106e9b85fdc76d"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imcos.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1bd6ac06b51fe197b36a7a6a48b9dc8f3dce7e309d808a504c459b0fbd79f607"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imcosh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6b92839e3e95ab3481cc0783672c216e77052b8114d13b045db197b31dddf3e4"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imcot.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cb0a2d0e17177c8950c2b87219abf932e4062b57a12d2d62664d0bd88dd6ac8b"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imcsc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ebdf66925661d3c9636d596d15f8df371777442e184c130ad13671e92bdcc5bf"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imcsch.mdx": {
+    "date": "2026-12-10",
+    "sha256": "308ff2b398f0b10daf0379d961113b5518c9e25d2775680eabf5573e89c89f5c"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imdiv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a7370d8efb43bb60d9f74db6f30aad4db485ec0545d933e335a3b4c7f2de1ddc"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imexp.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1e49f77e84208fbcd1c3619e094d526a982b65013badba61a8601e0747b5455c"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imln.mdx": {
+    "date": "2026-12-10",
+    "sha256": "13ab501dc2dfa49ce4af2f89b9fdb1ac9e452df4ad21cd34d6151f78df139316"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imlog10.mdx": {
+    "date": "2026-12-10",
+    "sha256": "f9396a7ee9d3c469e21577bbd881aae0285b4fd16170feaaf7095a8814b81b3c"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imlog2.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2ed5796e67028b980ee2005ac3bb2fac6e7a72a7586cf0d2c5df8cf85c024c35"
+  },
+  "docs-site/content/docs/reference/functions/engineering/impower.mdx": {
+    "date": "2026-12-10",
+    "sha256": "212865630eff7db4181d5b497ba47d1e223057fb9ab9d0fef1bd8e68a775e5a2"
+  },
+  "docs-site/content/docs/reference/functions/engineering/improduct.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0d58d83c5c40296115aedfefda6fa0bb0991bda3b3f72e8d6b223b4d3b88ec38"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imreal.mdx": {
+    "date": "2026-12-10",
+    "sha256": "dcef64de179a40d5a038ff55a4a4149c7b61bca37041b71b1e7f26c393df8fbd"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imsec.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d12663ee44dbf96544332d6adb8a46020f461064f76590858071cac1f7b3fe36"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imsech.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c7129c364ec5475347944ffef0c4f09f4349987450b299f0358e8b1d4261e65e"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imsin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "41201ac3fcf14bc9bcec2bcd67e9fed0332b2872a6e128f3bea1dc89f35dc764"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imsinh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2c74bd0ef8f6977eac506d0fff0213d7d4350c4036e7d6baa4cd38656fc4eab0"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imsqrt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ccc753ffbd16a0a071200d0b0d3490073da571771263e6ef4963eaaa5ea3b713"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imsub.mdx": {
+    "date": "2026-12-10",
+    "sha256": "05be663e26894473908da5fa4ac7e328768a0da4211a6e789b92ecd1dd4a8ee2"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imsum.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4a68b2c01c0a0f696e1c6720dbbef9d8f99019a02ffcd2947cee2f95d5ab9d89"
+  },
+  "docs-site/content/docs/reference/functions/engineering/imtan.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2cb812e6c0d82c341890cf3e110eecc3138c26a5cbe03513fdec527a869c1f55"
+  },
+  "docs-site/content/docs/reference/functions/engineering/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "fb8ccee967415f05edb9ce1b19e79939358998e1bbcefb6e05f3e8a0b9c391c9"
+  },
+  "docs-site/content/docs/reference/functions/engineering/meta.json": {
+    "date": "2026-05-19",
+    "sha256": "0ff9110a1c80977c21e4ca319266b179c1a6ac3ac74f43d7a6d2198dbaabd53f"
+  },
+  "docs-site/content/docs/reference/functions/engineering/oct2bin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "eb5d0642a7443da8b80b93bc97a3d913eca01b4fd41e6004823f22d6589a9f4d"
+  },
+  "docs-site/content/docs/reference/functions/engineering/oct2dec.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cbab21c49c7b4e1822e657aaf7445520fb3cc5b8e18af58f2cd057c97a298ec6"
+  },
+  "docs-site/content/docs/reference/functions/engineering/oct2hex.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c815ed0afb999041c1ba978ac62578687c2967a8a96fd76194fc66d32679791f"
+  },
+  "docs-site/content/docs/reference/functions/financial/accrint.mdx": {
+    "date": "2026-12-10",
+    "sha256": "74218388ead5925b6a1aaace8d15fa5fa3c7542f61fe3c8989dc4655d7a67568"
+  },
+  "docs-site/content/docs/reference/functions/financial/accrintm.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9453f99f330f15f590a9ee14d40b1c4a3a4d6bc63d3568c187c0668b0a1dca3e"
+  },
+  "docs-site/content/docs/reference/functions/financial/cumipmt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1681fc94b12eae6697c1701611de703246aa10eb1693f9534601c5bad4e953e3"
+  },
+  "docs-site/content/docs/reference/functions/financial/cumprinc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "35bfa6e9dd952c1ffd984fbb96305ef4389d42e0c6ffd282bbcc4f675bf236dd"
+  },
+  "docs-site/content/docs/reference/functions/financial/db.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bc4cb86cc3e7d6eb2ad69fd926f2c45884d256f1db1af0da2bf6b9ba8c51abb0"
+  },
+  "docs-site/content/docs/reference/functions/financial/ddb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ddc83ed7e9251ea420587b55026c16548e75afc69fb8ff912bde6ab3379a5bd7"
+  },
+  "docs-site/content/docs/reference/functions/financial/dollarde.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4795b99a341532697904b41da3a7b2a9b1c29addb424b5995da7f75c1d123558"
+  },
+  "docs-site/content/docs/reference/functions/financial/dollarfr.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5211e539a0e81785fe77eab2fe227ab6cfbe02430315e2c4a7da8800cff9a38e"
+  },
+  "docs-site/content/docs/reference/functions/financial/effect.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ec25233532c75de47e9dcd7107e46e8bb9c8be1f579d5ef65cfe3c08eb714491"
+  },
+  "docs-site/content/docs/reference/functions/financial/fv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e4b6ee03215695d897f8ea8d6215abfdcbfccf05d3f4c4730216a57db6b0c4f9"
+  },
+  "docs-site/content/docs/reference/functions/financial/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "f1ec29aeb088d552332e7f872204c4ed12d1cf819662794b4393c6551e51028b"
+  },
+  "docs-site/content/docs/reference/functions/financial/ipmt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7aba3f833e3d04edf6aa084b6884554b068cc920406c825e3efa431851dc0768"
+  },
+  "docs-site/content/docs/reference/functions/financial/irr.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6057a405cf70b1f292a18b6d35d42e9ab352b48aed87feb9210d9f0a63e301b1"
+  },
+  "docs-site/content/docs/reference/functions/financial/ispmt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "f7f57580d5321bce4cb4d034dde40b552745884948b65c0933ebce8f2344cca5"
+  },
+  "docs-site/content/docs/reference/functions/financial/meta.json": {
+    "date": "2026-03-24",
+    "sha256": "8d1650e2b942a80ff0b9bde9301b7239956e4547d31133afe68052408aec79c4"
+  },
+  "docs-site/content/docs/reference/functions/financial/mirr.mdx": {
+    "date": "2026-12-10",
+    "sha256": "65d160b8496ca3737ebcac67e66726edd6723f1bce94c920d9f8685296996d24"
+  },
+  "docs-site/content/docs/reference/functions/financial/nominal.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ddc6352db3f7a93b77d70162e6d87341155d009ae6e2165fd6c30741fc51c48c"
+  },
+  "docs-site/content/docs/reference/functions/financial/nper.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6687e35bfb27964ca573eb334f98c7b08fbaab48d1626e26d8248ad614dd7c03"
+  },
+  "docs-site/content/docs/reference/functions/financial/npv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "121dbe88074de2dbaa4dfe3fa43de99af9d9acb987892bacb7683dfe03000fc4"
+  },
+  "docs-site/content/docs/reference/functions/financial/pduration.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b5cbf931ed9e75cd437831ba9ac920961868f72cc73325704cb0ab5d14f374df"
+  },
+  "docs-site/content/docs/reference/functions/financial/pmt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e5f99d0e62307c635e50e1e5f244490d569ca33e89d9b3ed1a4305b0e1619694"
+  },
+  "docs-site/content/docs/reference/functions/financial/ppmt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d442276cdf1368cba782d2f708136bea2efee15c5df6f0a38862506a66c6020e"
+  },
+  "docs-site/content/docs/reference/functions/financial/price.mdx": {
+    "date": "2026-12-10",
+    "sha256": "34ec391ff602fc66d097409dd351427658a70dfea6649dd04041919217a53b56"
+  },
+  "docs-site/content/docs/reference/functions/financial/pv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "88d026e8dddc644a62a00f35a021619a5f2b5494afde2c76c53a85791b30b280"
+  },
+  "docs-site/content/docs/reference/functions/financial/rate.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4f7b2a84ad0c951a0c04721a90d760ba4699df85e8a550b286e04a5e2bd36efc"
+  },
+  "docs-site/content/docs/reference/functions/financial/rri.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9967dcf6d9f8d0aa03a892d2c3dfeaf21733209df4c399019f5cde12cdaa114e"
+  },
+  "docs-site/content/docs/reference/functions/financial/sln.mdx": {
+    "date": "2026-12-10",
+    "sha256": "08a612256c74b3bfac4ef1c7fc47d9c33819a06505dcbe22e098aa027a151f55"
+  },
+  "docs-site/content/docs/reference/functions/financial/syd.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1a5125c4f5f415a8d23c1a4b842cb1a37bf88dad487cb4bf2d1318000d1bc2f0"
+  },
+  "docs-site/content/docs/reference/functions/financial/tbilleq.mdx": {
+    "date": "2026-12-10",
+    "sha256": "dde08595c8043403fe7f5c8b1256e575aea9e01510d3b74484cd9044216095b9"
+  },
+  "docs-site/content/docs/reference/functions/financial/tbillprice.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6300d6418b9f75155b51ff8f7f7d3a719c9b6f8c289ee1b7422742e0764fcdf4"
+  },
+  "docs-site/content/docs/reference/functions/financial/tbillyield.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0d85e7e0386bc8637b661bff2f46f0347dfd7b5fa4a4cc6a3983885b7aa71e2b"
+  },
+  "docs-site/content/docs/reference/functions/financial/xirr.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bf789870c40c283bd71a6c7d5ef16be368affa5215bff66510445edfa50d89af"
+  },
+  "docs-site/content/docs/reference/functions/financial/xnpv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3a9eafa64f5087bdfd376812cbeccdb3988d5a16409c2854cdf1c9379c91eeb7"
+  },
+  "docs-site/content/docs/reference/functions/financial/yield.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ed0805bde7515abc6d683194060b2bbb5ba5bc6ba9fc7bca89e2d62f7fd5750c"
+  },
+  "docs-site/content/docs/reference/functions/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "320704930a62eeb584c00d3665ecc00e718fdc3bcfe3fcddf0d5fe0d8bba815e"
+  },
+  "docs-site/content/docs/reference/functions/info/cell.mdx": {
+    "date": "2026-12-10",
+    "sha256": "22f5b38fd55fd6fe3e1404d1b76da8e67eef6f78d9042b8f7d84241bc46d6975"
+  },
+  "docs-site/content/docs/reference/functions/info/error-type.mdx": {
+    "date": "2026-12-10",
+    "sha256": "59b36d6395f4065039e317a9e21dbf0330e53b1e3d717b3cb43ed98ec54d9a35"
+  },
+  "docs-site/content/docs/reference/functions/info/formulatext.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4ddc4cce26ecbfd4d315e976ce71801ff210f7ac4df89daf4ba3884213fa949d"
+  },
+  "docs-site/content/docs/reference/functions/info/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "26c1505d5f0c224d89630069363d7c85a3c365f5392a2d0b53bf503581c861cd"
+  },
+  "docs-site/content/docs/reference/functions/info/isblank.mdx": {
+    "date": "2026-12-10",
+    "sha256": "635254c705df82330259fca618b0440418756c72326e479a8d2399a27394ec15"
+  },
+  "docs-site/content/docs/reference/functions/info/iserr.mdx": {
+    "date": "2026-12-10",
+    "sha256": "09806832088cf219299df948859b3ec254f08ccda08c768353e7048f2bc4605a"
+  },
+  "docs-site/content/docs/reference/functions/info/iserror.mdx": {
+    "date": "2026-12-10",
+    "sha256": "359ea38be1b695a5862ff867fb9c501b76ed526d093aadf32522ddf0bc29af16"
+  },
+  "docs-site/content/docs/reference/functions/info/iseven.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7390465b13bd6f07aacc0164f8c2e1f3609819d414e29bcaef438625393a38a5"
+  },
+  "docs-site/content/docs/reference/functions/info/isformula.mdx": {
+    "date": "2026-12-10",
+    "sha256": "393d29aa9f46b55965fb350564319c95bce9251921cdf1227b37524161eff2af"
+  },
+  "docs-site/content/docs/reference/functions/info/islogical.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d5619063cb342d180519db2f51d6ef1c6db6ad017d48c3d27f624522cb57e372"
+  },
+  "docs-site/content/docs/reference/functions/info/isna.mdx": {
+    "date": "2026-12-10",
+    "sha256": "475203abc3822b00daff30069e5b000c36f999dbb74dafc00a4912c3d2762e76"
+  },
+  "docs-site/content/docs/reference/functions/info/isnontext.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bd8013f2cd37368673638b6ab42db32d2809da8d3c55dd7a9205abaa98a6ce67"
+  },
+  "docs-site/content/docs/reference/functions/info/isnumber.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a250fd23e89f9b111f81ed7bfe350a6a660ade3935364d370748f5e6966ac04c"
+  },
+  "docs-site/content/docs/reference/functions/info/isodd.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c6ec8724bda6cbfebe39e71c4760b5d7c478dd792ac7423f5acb6ed8575b01f8"
+  },
+  "docs-site/content/docs/reference/functions/info/isref.mdx": {
+    "date": "2026-12-10",
+    "sha256": "875ddc1cbcc5d2d549428dd3a100f457863204a7a6e93c62d9b85467cc32db7b"
+  },
+  "docs-site/content/docs/reference/functions/info/istext.mdx": {
+    "date": "2026-12-10",
+    "sha256": "82d2d8d90ce5bddc3e8a51fb5a715c4f24f50906d4b4589f211c1582065ce804"
+  },
+  "docs-site/content/docs/reference/functions/info/meta.json": {
+    "date": "2026-09-01",
+    "sha256": "14cb1ceb62b3bf65a55bbe2e7f6180c62d907e51f279cfa03fa730f7395f703d"
+  },
+  "docs-site/content/docs/reference/functions/info/n.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3846361eef8ee1c922efd275814cf98efcbe1cd77f742ccfeb19b1c4e70ab773"
+  },
+  "docs-site/content/docs/reference/functions/info/na.mdx": {
+    "date": "2026-12-10",
+    "sha256": "234dc43b7f848b961b7629fe9172e57e9b23d64df9b355f3bc7fbde1507bacb7"
+  },
+  "docs-site/content/docs/reference/functions/info/sheet.mdx": {
+    "date": "2026-12-10",
+    "sha256": "62dba4a17ab7e4e6a05337a13f2cc3eb1e1c43ad72f4974c4aa31bdf1bd0c2d2"
+  },
+  "docs-site/content/docs/reference/functions/info/sheets.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d831e033674f8451577914d0b7a02b2ead65829c6768c359ad9acab88cfcab85"
+  },
+  "docs-site/content/docs/reference/functions/info/t.mdx": {
+    "date": "2026-12-10",
+    "sha256": "99cef7db51be282e451a8dfc23767a43f5c67295f305a3dfb49961be84856bb9"
+  },
+  "docs-site/content/docs/reference/functions/info/type.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d6eea6a2007bba79f0b1cd4ffb57a8b33ce8ac3a4523e30677021ac0bf0373c7"
+  },
+  "docs-site/content/docs/reference/functions/lambda/bycol.mdx": {
+    "date": "2026-12-10",
+    "sha256": "24a7ee8126bcf443eb2da7178ed55c1b461efd2220d9346ab48b3e53dd582196"
+  },
+  "docs-site/content/docs/reference/functions/lambda/byrow.mdx": {
+    "date": "2026-12-10",
+    "sha256": "481d4bbd06b367ef041fcc9f57dbb8d5d87ae4c0afea5f48726db703a2cadaf1"
+  },
+  "docs-site/content/docs/reference/functions/lambda/index.mdx": {
+    "date": "2026-11-29",
+    "sha256": "94db5ca242aebcdd6809a4b6a8086a231956681c28c56d567c02e31a52766453"
+  },
+  "docs-site/content/docs/reference/functions/lambda/isomitted.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cd160b3b4a50fc77eaf4654b7a21eb449aa8b53d7b7267c9b8b61a294cc003e8"
+  },
+  "docs-site/content/docs/reference/functions/lambda/lambda.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b55b2dbc2bc270cbaaee9654b8a639abbf3703d747234ddd2610e797427dee3a"
+  },
+  "docs-site/content/docs/reference/functions/lambda/let.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8786086b32fae4709977e9bbfdfda7eb3298583e7026f19f93ccbc88ef02d61b"
+  },
+  "docs-site/content/docs/reference/functions/lambda/makearray.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cefb93c5fe3a077075615e2ee2af891cf5075e5b3a33563b621d058e7e08dd59"
+  },
+  "docs-site/content/docs/reference/functions/lambda/map.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8ea062cf3c46ce86c0bbfb3794062ffbee30450a871eb7a3756b64e9c0f554c1"
+  },
+  "docs-site/content/docs/reference/functions/lambda/meta.json": {
+    "date": "2026-11-29",
+    "sha256": "4c2498ffbd2f1f40d311b3d08ff1791f5cb0c2403ae84da3715ba34f70abe66c"
+  },
+  "docs-site/content/docs/reference/functions/lambda/reduce.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5e8c0bd34c91916375f19b467fbca407d49fd9f63aa94b84f69e6ad63ee2289a"
+  },
+  "docs-site/content/docs/reference/functions/lambda/scan.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b918bc32fbcca5081a96f21434da909ac20fb37336d18d2fd5d015a483a05835"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/iferror.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0c6b6ea0d56e93a8f33af123ad937a02bf834fe6e32ce1aeaab25560502d3cc5"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/ifna.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fd2e71bbc4e6f99b4be4f5608616e673f100aec7b27b7b619bdf5e749933edbb"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/ifs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8864679d07457d1868608b77c8ef734b5f9bb18398250511c4351d49f5e3613a"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "22cee898dc28cf5db3a52a027a8eab21f4183c48ea3879cfd834d22b4b02d61b"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/meta.json": {
+    "date": "2026-03-24",
+    "sha256": "fb306727ef1c67981c0dca3ee87995e7e988c3488b6e8a503414fe9fe1598787"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/not.mdx": {
+    "date": "2026-12-10",
+    "sha256": "134a371cc0ba9248943686a4abc5c8db8dd654e80887fc58f375b5a1968d3c0a"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/switch.mdx": {
+    "date": "2026-12-10",
+    "sha256": "f1068fbab28549c4aaaee9f4d593ff26e7899d972a0ee72900c68d2ed1af3d29"
+  },
+  "docs-site/content/docs/reference/functions/logical-ext/xor.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d3843984d142effe8c63022ef234b5fd8bf7fc235f8c0a1dc16178cdb66afe04"
+  },
+  "docs-site/content/docs/reference/functions/logical/and.mdx": {
+    "date": "2026-12-10",
+    "sha256": "aff07583a5f3231335eec687583204e52b913868f67dd6abfca75f25c6cd365b"
+  },
+  "docs-site/content/docs/reference/functions/logical/false.mdx": {
+    "date": "2026-12-10",
+    "sha256": "99100d03da632ba2e214062cf38f43cd7351cdd43a391cc94c6be8bece0f80e2"
+  },
+  "docs-site/content/docs/reference/functions/logical/if.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3218a4afd31dbe12a427cf73929b92b9b1b607fe4ff772d692d6e386a61da14b"
+  },
+  "docs-site/content/docs/reference/functions/logical/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "b4833a3d937d3ce6e982576f8161fe89878e588e43d091600bcf0fa0b3f8ae8b"
+  },
+  "docs-site/content/docs/reference/functions/logical/meta.json": {
+    "date": "2026-02-22",
+    "sha256": "5eb6ca1572dbad9ec17ae50ab07b8c9cd5789b787f70e8d96c394575bbe4c0db"
+  },
+  "docs-site/content/docs/reference/functions/logical/or.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ed2f1549a0f2288cfc6d30af34e8f8528c599513a5d381912c2a1c1aa0d8d311"
+  },
+  "docs-site/content/docs/reference/functions/logical/true.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ca44b10dd041e06c80007be64e2e8164013f1eece9ce50242b07c1b3673bd608"
+  },
+  "docs-site/content/docs/reference/functions/lookup/address.mdx": {
+    "date": "2026-12-10",
+    "sha256": "88a91b44c9bb25b827c0060af796b1c570720fa1b8f98b39321254e5b02a6f50"
+  },
+  "docs-site/content/docs/reference/functions/lookup/choose.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5f8c7465d023a2a1aa037504270d798c0c713032ed62e037e88cd6f27ee8619f"
+  },
+  "docs-site/content/docs/reference/functions/lookup/choosecols.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8c64f6b528df2f44feff96b051d0b4c56cc1543d0b2136f3133471884db9fa42"
+  },
+  "docs-site/content/docs/reference/functions/lookup/chooserows.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ac7838047f89e8150529d903fab0e4734df4a9dc420aff3a5b33c56dc7e9b317"
+  },
+  "docs-site/content/docs/reference/functions/lookup/column.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d73ef5463052a325fc052a3829548fcde4dabdf7d9d54a6d284229c623dce010"
+  },
+  "docs-site/content/docs/reference/functions/lookup/columns.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c609957fb3e3ddb10e4bd2443a62266950410531c9ea736b5016f51ff432f066"
+  },
+  "docs-site/content/docs/reference/functions/lookup/drop.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0dac853b5414a100650a8baff2b71eb8cc647a01226d9920c3bd5f3fc3c21021"
+  },
+  "docs-site/content/docs/reference/functions/lookup/expand.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8e4d6fe79ba276da34eb15983488d8765456d0fd0685d911a23442ef718bbefe"
+  },
+  "docs-site/content/docs/reference/functions/lookup/filter.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fd43ffa8bac8d3e982bc47c355099b5bdf5d1311c6076584318b8becb38210da"
+  },
+  "docs-site/content/docs/reference/functions/lookup/groupby.mdx": {
+    "date": "2026-12-10",
+    "sha256": "99ec0cd5c23a0ca3ef1ad9b3536c962a56be0d0b68e9476758650370c01cdbd2"
+  },
+  "docs-site/content/docs/reference/functions/lookup/hlookup.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8962089f579367d9a080156a321c511df05d0b098813d986e071a630bec1f3a8"
+  },
+  "docs-site/content/docs/reference/functions/lookup/hstack.mdx": {
+    "date": "2026-12-10",
+    "sha256": "444c01248c5179315bbb9ee0762aa5ed0806167b8b009f5f790f770548c236ca"
+  },
+  "docs-site/content/docs/reference/functions/lookup/index.mdx": {
+    "date": "2026-11-29",
+    "sha256": "d535d9855f8e7f3021ee41a95e299d11b83735b4640373100e1791f47f843fed"
+  },
+  "docs-site/content/docs/reference/functions/lookup/lookup.mdx": {
+    "date": "2026-12-10",
+    "sha256": "715aa47be9588ffb98ff0ca864301c58d5a4bd8af7113f357d2526dd482677f8"
+  },
+  "docs-site/content/docs/reference/functions/lookup/match.mdx": {
+    "date": "2026-12-10",
+    "sha256": "41da9ccd237de0c639ffbd9f5e1139caa70357d840c8fc6fde7e250064a57558"
+  },
+  "docs-site/content/docs/reference/functions/lookup/meta.json": {
+    "date": "2026-11-29",
+    "sha256": "cba6868de63ccc08a51fc52b6c968cbea1af23bdeb9ed6539208e67fbf5f0070"
+  },
+  "docs-site/content/docs/reference/functions/lookup/pivotby.mdx": {
+    "date": "2026-12-10",
+    "sha256": "768ad40fcd0915dd162e32eea77e5956683f93ce48b8b9e55913a4331fb0a24b"
+  },
+  "docs-site/content/docs/reference/functions/lookup/randarray.mdx": {
+    "date": "2026-12-10",
+    "sha256": "79d4f2b2f94c9db82db7979c802145d5a70014c7608720227e7f057bdcf7dd11"
+  },
+  "docs-site/content/docs/reference/functions/lookup/row.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9471c52f26cea97e729cc4572c0e1feff7c579a298470200faafc227476b7100"
+  },
+  "docs-site/content/docs/reference/functions/lookup/rows.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4b37a85236b5e3e343063d11eba16d0aaaf4a31ea7b66b943ff78aacb0c62b8a"
+  },
+  "docs-site/content/docs/reference/functions/lookup/sequence.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0db2da3fe2e195a54821e9ccc3bc3a3d1eaa3eba7d7ba2071b0cee72c1efe551"
+  },
+  "docs-site/content/docs/reference/functions/lookup/sort.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a92ad1bf6942993b20cf4b88b30ec4f96aed225f6e17f417e3c7b03cf08c04dd"
+  },
+  "docs-site/content/docs/reference/functions/lookup/sortby.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cdfb76abc1f26f337f78489b4bdc5250e6dff04733d534411ff667ab2c479cdd"
+  },
+  "docs-site/content/docs/reference/functions/lookup/take.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2056f59496efc44567b5fac93395de5793c7ad9a8694643dfddcaccaa98d90fd"
+  },
+  "docs-site/content/docs/reference/functions/lookup/tocol.mdx": {
+    "date": "2026-12-10",
+    "sha256": "82da69e541102806613d3a8aa4083406af09bf00bb57e8771a50b15bfbeb1c70"
+  },
+  "docs-site/content/docs/reference/functions/lookup/torow.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a8139b811cea668b42fe95a56adb304beea9c6f0fd66a5dbfa082dad4326d08a"
+  },
+  "docs-site/content/docs/reference/functions/lookup/transpose.mdx": {
+    "date": "2026-12-10",
+    "sha256": "20b32f8386277ee552109a685688ebadbaa958fa7a190a966995289b75dd13a2"
+  },
+  "docs-site/content/docs/reference/functions/lookup/unique.mdx": {
+    "date": "2026-12-10",
+    "sha256": "251d5561a5493366d1ee54145829de04099d185898286f7df389155a70b10600"
+  },
+  "docs-site/content/docs/reference/functions/lookup/vlookup.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4f346eabf65f764e5a83f602cf1aa7063d3a8d91213bc3d1aa783cc18ca854c4"
+  },
+  "docs-site/content/docs/reference/functions/lookup/vstack.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c9c8f8451fe6c0ff97eaf7dec701fc7a7ae35cccb9b069eae928a8975c4baeb5"
+  },
+  "docs-site/content/docs/reference/functions/lookup/wrapcols.mdx": {
+    "date": "2026-12-10",
+    "sha256": "50a2e189dfe4f21ebc16708ecf031257a8988292b047ea03a38dd02072d4ffca"
+  },
+  "docs-site/content/docs/reference/functions/lookup/wraprows.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5bef9d380b11accf7bc8a9fd5f2ee8b56b2159b88e5507d87ce04be224cded1c"
+  },
+  "docs-site/content/docs/reference/functions/lookup/xlookup.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5d88f93958ed33f299fc1c1c00357da1b8ccc2fcdfdaf713a9afb14f1196dc3f"
+  },
+  "docs-site/content/docs/reference/functions/lookup/xmatch.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6955ad5f8a4d10bb0030f27edffc2d179bd41041ba6f45f1bb32ab37c0c1c9c1"
+  },
+  "docs-site/content/docs/reference/functions/math/abs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bb566d27da8a8fe1debbbf4394d5f8c1a0f40ff6ada3b2f8af9c763e94c305c1"
+  },
+  "docs-site/content/docs/reference/functions/math/acos.mdx": {
+    "date": "2026-12-10",
+    "sha256": "95f4a66f4316da5b65b91b38c4f9ab6774ea83cae0906c6042f621f0a1b10a34"
+  },
+  "docs-site/content/docs/reference/functions/math/acosh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3334c00e7566d5308ad347da3bc6a8a679b3791fbdaf04351d6753f757359e7c"
+  },
+  "docs-site/content/docs/reference/functions/math/acot.mdx": {
+    "date": "2026-12-10",
+    "sha256": "edb10fed4dd4005d45ae4c53ab6e8a4832cc4fbdaa90aa8e6c65141269dadb4d"
+  },
+  "docs-site/content/docs/reference/functions/math/acoth.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9aedcceb5b659a337a371b2319031973ae63509c7570ca0a6902cce07aa91cac"
+  },
+  "docs-site/content/docs/reference/functions/math/aggregate.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2bf3124e8c207146fd235d00dd3b24b10d0e1006b6634b6c2cd0d378f16989bc"
+  },
+  "docs-site/content/docs/reference/functions/math/arabic.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0167e4d94adec72f3d3f7962be185739f08deada6f7a78b3209431402a27118b"
+  },
+  "docs-site/content/docs/reference/functions/math/asin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fcf41a3faba9019bfb623d8c20455a4b012bf5918ae23757c863ba8cc6e4ab2c"
+  },
+  "docs-site/content/docs/reference/functions/math/asinh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1325991503b80fa7c9710a3e39d3f79fde0b3bd4d73067e9d31320d22a626a15"
+  },
+  "docs-site/content/docs/reference/functions/math/atan.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fb63051f7fb5d97a8ffd4e17c00d9ca22340f379ce643da13fb809fbc731d961"
+  },
+  "docs-site/content/docs/reference/functions/math/atan2.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8c3f091c2e5aee4e98bb5734e2314e2e83b15e45c80d6d6560a51bf3864d99a3"
+  },
+  "docs-site/content/docs/reference/functions/math/atanh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b869a5467ab45a83ea5c6b5e436c2c76fd4f6b9dd8fa16b50de703570947c3cf"
+  },
+  "docs-site/content/docs/reference/functions/math/average.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8dea6d0d7202adf747b186387e97674a67241cd5b324af3dcd1f3f41816567ed"
+  },
+  "docs-site/content/docs/reference/functions/math/averageif.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3358f06a8167547cf6bd3f5d72b27d612757375e4d351845b92da605040be7e5"
+  },
+  "docs-site/content/docs/reference/functions/math/averageifs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "77ddf75aee1dd609f3012d246554a2b6cf5f011384fc8c853e6aed1586ac434d"
+  },
+  "docs-site/content/docs/reference/functions/math/base.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3cc0e5a64653c90ee8cc0d501b11cdfe6076ec7199b93c2c25546fde911fff3d"
+  },
+  "docs-site/content/docs/reference/functions/math/ceiling-math.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a8511d11dce8a6372bde2c488c02fc1825c7096e60d9c2accd3539f248ac37e6"
+  },
+  "docs-site/content/docs/reference/functions/math/ceiling-precise.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1864b1a2e659d569ad19f76e5ba835ff02f377e31f6fe1fe99a7b0d0be1d8143"
+  },
+  "docs-site/content/docs/reference/functions/math/ceiling.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9b5c13cb3b7b985d1e35b2bea1a84a4687edff3dfde7e56b05ab8ac315a9e370"
+  },
+  "docs-site/content/docs/reference/functions/math/combin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "38cc840923cff13ce34f0cc5e49dc9ff37b47b3814768b7f12e4dfc833178a56"
+  },
+  "docs-site/content/docs/reference/functions/math/combina.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c2dacc3ba8c990282b5f360e9afa4d0e2da81dc68c1656fda9f5f7f38a3b0168"
+  },
+  "docs-site/content/docs/reference/functions/math/cos.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9a08f9fc9106da8d1aab142c2887276d4fbaad33a7331c84f68fd8ae16c3a4ce"
+  },
+  "docs-site/content/docs/reference/functions/math/cosh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2a074b424336868eb8157ab48aa3f415c6096106618f66c8d088fb3f87ea180c"
+  },
+  "docs-site/content/docs/reference/functions/math/cot.mdx": {
+    "date": "2026-12-10",
+    "sha256": "af8721e5e95934fbcf1f3339e7e3c9a5ffcbe5857c20eadddb06871cc89de6bb"
+  },
+  "docs-site/content/docs/reference/functions/math/coth.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c12c2cf8ef7586274ddfaf911ce9a6e338a310fc9a2b9f7c1825043be1608e87"
+  },
+  "docs-site/content/docs/reference/functions/math/count.mdx": {
+    "date": "2026-12-10",
+    "sha256": "913bd7f1c10269cc87b2c67863718af3003a586868bd53457887df1bed05e5d9"
+  },
+  "docs-site/content/docs/reference/functions/math/counta.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5981255144f29b3544840864dfd2ecbb307aa7ac0649c3515d271d1c7af88bc5"
+  },
+  "docs-site/content/docs/reference/functions/math/countblank.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2c309f6c02f11dac0a97b9685bc27c231802c7ae8d69a0cb8906d8e9f4418ae0"
+  },
+  "docs-site/content/docs/reference/functions/math/countif.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9af9c234d7c451a3814441d17ebe916ad48686863d60b3433e48706308fb49d6"
+  },
+  "docs-site/content/docs/reference/functions/math/countifs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "509ce654808a959518d66b01de8b05119eac682e41dc44c5079c841263803158"
+  },
+  "docs-site/content/docs/reference/functions/math/csc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7baa2efa6cc31fa4b13119ebffa4e03d902eb143fdc60fc56e41b58d67c05e25"
+  },
+  "docs-site/content/docs/reference/functions/math/csch.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ddf73f8df0c708495e927120b16492b6d03fc45cd10f6ed2edea170e54d476bf"
+  },
+  "docs-site/content/docs/reference/functions/math/decimal.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b0cda5cc2d73abbd26aed1557f2a5a0949cf17143c476b38b4245c8148f0f050"
+  },
+  "docs-site/content/docs/reference/functions/math/degrees.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e957b64d6afaab74918e631686bf565d4a6330a5204739483f9dcae87628ba92"
+  },
+  "docs-site/content/docs/reference/functions/math/even.mdx": {
+    "date": "2026-12-10",
+    "sha256": "275a2469efa3685ddc650ff3dbe13df5659902dc8d4a3c44563fd096ca3534e3"
+  },
+  "docs-site/content/docs/reference/functions/math/exp.mdx": {
+    "date": "2026-12-10",
+    "sha256": "31f122cb2e4bf537060afcf5876262e0ab3df69f9af8e198b08c380dad6165b1"
+  },
+  "docs-site/content/docs/reference/functions/math/fact.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a7b887a6606f984c137e8929a73ecbf8cf71e56645bf35ae1a96a06598fa0f2a"
+  },
+  "docs-site/content/docs/reference/functions/math/factdouble.mdx": {
+    "date": "2026-12-10",
+    "sha256": "599906226de0c62c5f7fb2b889d99b6658e9a9280a4116d46384cac731c70250"
+  },
+  "docs-site/content/docs/reference/functions/math/floor-math.mdx": {
+    "date": "2026-12-10",
+    "sha256": "13a7de68e63645180ae969a7d5a4af4ad9c1488a02b08f9fdfda2d64e1478920"
+  },
+  "docs-site/content/docs/reference/functions/math/floor-precise.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c5488c0fc51b6602324c27f54b413f3dc5a572588bbbca774f7ae602b4d4d67e"
+  },
+  "docs-site/content/docs/reference/functions/math/floor.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d10eb0def46b010de17522f125f2f9369278086963b2bfc9c4ac3e83d6b2ce50"
+  },
+  "docs-site/content/docs/reference/functions/math/gcd.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fd6f82ae0a07bc46a3a0eb0c640fe1183b2c2839d66b996a1b914c5816b9e83f"
+  },
+  "docs-site/content/docs/reference/functions/math/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "0540a111d50fad65e6c0edc2014d8659cbcdb1e85ab3503255ad466528920167"
+  },
+  "docs-site/content/docs/reference/functions/math/int.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ec4f2e3067c0ad357942f11cd6f1c9bf26ad30a3d33b412c36b23a886ec091a1"
+  },
+  "docs-site/content/docs/reference/functions/math/iso-ceiling.mdx": {
+    "date": "2026-12-10",
+    "sha256": "55776dac4c8cbf06f8361a106c495a43cdbef15a97fa7539b14ae106663618eb"
+  },
+  "docs-site/content/docs/reference/functions/math/lcm.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2482b9f2004f70bfce858bb14dc0609b7857c4f278ea74653ab1e95dcd844f41"
+  },
+  "docs-site/content/docs/reference/functions/math/ln.mdx": {
+    "date": "2026-12-10",
+    "sha256": "50ccc66799e854e64a50b19e37b0cc8b2543d4ebf04b595cc8ab34267134e1e7"
+  },
+  "docs-site/content/docs/reference/functions/math/log.mdx": {
+    "date": "2026-12-10",
+    "sha256": "93805edef1433393d51a2646b8cafce347bc57115a585995cc5ef8d87ce19e57"
+  },
+  "docs-site/content/docs/reference/functions/math/log10.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6a90cf57fb5e99a996bfa9d9725c7a62e0b460e68d6d038979119be1ddd098a8"
+  },
+  "docs-site/content/docs/reference/functions/math/max.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d9d7e95c6400a8952a2763c450b3e1330fe7ad7992d888c34007117de15419aa"
+  },
+  "docs-site/content/docs/reference/functions/math/meta.json": {
+    "date": "2026-03-24",
+    "sha256": "2315b386b4d3bcbe959e4ec91252e8e2a476777355e4a74bb9405592841a3f0b"
+  },
+  "docs-site/content/docs/reference/functions/math/min.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3bfda262b01ceb6525416b117a19965398f68bee6528ce61103ef58c039f3963"
+  },
+  "docs-site/content/docs/reference/functions/math/mod.mdx": {
+    "date": "2026-12-10",
+    "sha256": "147b738d350bee2b912df5c50f7de753fd25c0773f939f8a89c8696f6bcc99fe"
+  },
+  "docs-site/content/docs/reference/functions/math/mround.mdx": {
+    "date": "2026-12-10",
+    "sha256": "afe4b99bec99b0f277a0d95fb45cb82c0259c7d8a91f12879d3d0ba62fb4affd"
+  },
+  "docs-site/content/docs/reference/functions/math/multinomial.mdx": {
+    "date": "2026-12-10",
+    "sha256": "67557cc38cad7bb890309be06e85d0be350f84a9268692d0f7b26e7e272a8d20"
+  },
+  "docs-site/content/docs/reference/functions/math/odd.mdx": {
+    "date": "2026-12-10",
+    "sha256": "df10847e7af7474cfb89197f9cd5b270024a08d0c98e7cb8aef3b9db2e65bbf0"
+  },
+  "docs-site/content/docs/reference/functions/math/permut.mdx": {
+    "date": "2026-12-10",
+    "sha256": "19f641cceddb30b6e0bc9f7ecf9974838b9cc6f031e0f03a6aff41c2bba67024"
+  },
+  "docs-site/content/docs/reference/functions/math/pi.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7054bac3793f594c787c02fef1983ac59d9016dd8350b547bbbb347dc0f4ab17"
+  },
+  "docs-site/content/docs/reference/functions/math/power.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c74ceb22be8612745e85c829c5334ee090b944178c1afa151c92cb4fa3e49cf0"
+  },
+  "docs-site/content/docs/reference/functions/math/quotient.mdx": {
+    "date": "2026-12-10",
+    "sha256": "909a2e84ddd33ca7b25b3c7a1383d506ab5eaee39f261cc84692e061675c7334"
+  },
+  "docs-site/content/docs/reference/functions/math/radians.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2029a7a065afbe60a4a6c3b0c417210108f149c7a84524a4344a62d5fe073998"
+  },
+  "docs-site/content/docs/reference/functions/math/roman.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8e19a784e6fcfb6e034458828e9ac38a2bb97b59fb44db5a28df8750bbcf8691"
+  },
+  "docs-site/content/docs/reference/functions/math/round.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b4df70fe12153cdf50fcdc10135c404a14c67fc2147dadbc20bdcc95d2d6d476"
+  },
+  "docs-site/content/docs/reference/functions/math/rounddown.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c79c915d1522d0ada2551aa8e31df08cd86095264488388673ec1262f7ce1097"
+  },
+  "docs-site/content/docs/reference/functions/math/roundup.mdx": {
+    "date": "2026-12-10",
+    "sha256": "da9931237659e205474562b9702ba4d36379113d262d9737b26b9c572cd68261"
+  },
+  "docs-site/content/docs/reference/functions/math/sec.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0eb341319fee0f1630a6f2cb3561526a16e61c7a00591d030f5f00b45b1e53bc"
+  },
+  "docs-site/content/docs/reference/functions/math/sech.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5baa695b5d4d4105ce6f5920775ab0b0d477e82fc05fd8637116d3ef1472bd8a"
+  },
+  "docs-site/content/docs/reference/functions/math/seriessum.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6023fad7591057aab4c229d5f37b0a1e77042c92a6d4e3c6874bd85bb6277a7e"
+  },
+  "docs-site/content/docs/reference/functions/math/sign.mdx": {
+    "date": "2026-12-10",
+    "sha256": "eeba01d62cccb596e27b45d223b444fdb2ac9c9b4e4b6c493108fe5e5f668c27"
+  },
+  "docs-site/content/docs/reference/functions/math/sin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bdb5468141e55dfbe16a7dfe1a9dd77ea59128025e98cb1c2fbb469d97aace3c"
+  },
+  "docs-site/content/docs/reference/functions/math/sinh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b9476dabd0dda663869bfae8647bdd3443c3d68bfd2e339dd213259a643e4580"
+  },
+  "docs-site/content/docs/reference/functions/math/sqrt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ecc10398df2013eff3ca92f8a68a004e3b19ad1c49f7c6e72360867315e50c18"
+  },
+  "docs-site/content/docs/reference/functions/math/sqrtpi.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bad3d5504aecd3864cdb2ea8de2cf17f0649252b35cfe30f27bf5c1caa350601"
+  },
+  "docs-site/content/docs/reference/functions/math/subtotal.mdx": {
+    "date": "2026-12-10",
+    "sha256": "f4de001048f49933345f1fa514556ff379ddd91e28305131881035522fa6c7e1"
+  },
+  "docs-site/content/docs/reference/functions/math/sum.mdx": {
+    "date": "2026-12-10",
+    "sha256": "68f70b36f5bdbf81e874596d5193c365ba18a957f6d707649768a9bcb51d1869"
+  },
+  "docs-site/content/docs/reference/functions/math/sumif.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d7cc9661f02f10234d702c85aba77d1b59f2534e3fe8ba432216a4db4d7ff41d"
+  },
+  "docs-site/content/docs/reference/functions/math/sumifs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c018e9b562fe86cb705392dcad762ba2329305d7737e388ce53866fd8736c576"
+  },
+  "docs-site/content/docs/reference/functions/math/sumproduct.mdx": {
+    "date": "2026-12-10",
+    "sha256": "991411ad6ee373bc8281a99ed4731173c2ff24f7b3400c3d1fb8930c833bf58c"
+  },
+  "docs-site/content/docs/reference/functions/math/sumsq.mdx": {
+    "date": "2026-12-10",
+    "sha256": "04f3de7d24eab98d67191be4fd2b7ab7ac49e1ed829bca2f873686d4bbafe513"
+  },
+  "docs-site/content/docs/reference/functions/math/sumx2my2.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fbed153edfe7da4e053b440703d31cb45f4de11402e2759292cdb5ec7d7c557d"
+  },
+  "docs-site/content/docs/reference/functions/math/sumx2py2.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8b1aa6cb4a5fbd45b0d07b8dd3475bb3340e8564bc0e8bc409d2052bd504b522"
+  },
+  "docs-site/content/docs/reference/functions/math/sumxmy2.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d4bd11e0c6acc34e32bb317143c89b52f496b371ae3eb0982a415160f32f6cba"
+  },
+  "docs-site/content/docs/reference/functions/math/tan.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d301ecdd56e73fdac2820e976eae2c5709966da3870696ef97ab6e71c03fc9d5"
+  },
+  "docs-site/content/docs/reference/functions/math/tanh.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1010105858fcafc8470855d46efdfcf270be6b2f91d105efeb371398ad37b32f"
+  },
+  "docs-site/content/docs/reference/functions/math/trunc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "168eae7e7a25028cfe68fdf447992db1b898eabf09ee61a41579ab30b745ae84"
+  },
+  "docs-site/content/docs/reference/functions/meta.json": {
+    "date": "2026-11-18",
+    "sha256": "6e943a6b026ccb541e6d65e48cd8ea1c1d4cea3fea6b3b495b8a5896de430283"
+  },
+  "docs-site/content/docs/reference/functions/random/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "375ad51deadb5b2986ee278ca00b4eff667e67e13ce0b66fb25e3a61719ece93"
+  },
+  "docs-site/content/docs/reference/functions/random/meta.json": {
+    "date": "2026-02-22",
+    "sha256": "89f7f97a33cf54c0d3f0ce01924b53d8b9f89d5ba9661739233a636fd11e4007"
+  },
+  "docs-site/content/docs/reference/functions/random/rand.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a84c769dc2dac613eac1ce2fec0b8f7954a3ff7c1901efd941e9612878e9c800"
+  },
+  "docs-site/content/docs/reference/functions/random/randbetween.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fd8c9de85f59fe8f92adab96f8ea5f94a880da97aceaf2f24b12c691436db74e"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/anchorarray.mdx": {
+    "date": "2026-12-10",
+    "sha256": "338cd41f8aa93fc22cb3ddf897fdf18a0ba346637b949ea4111bc2f848526d2c"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/areas.mdx": {
+    "date": "2026-12-10",
+    "sha256": "13331fd335fcb43add806b0edf8ed66fff9d00134dd230ebe8e8f1c875571051"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/hyperlink.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cdca77e9883c8d01c828a5109fde14a08d90ed76d61a5b1ac381eb0dbe63420a"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/index-fn.mdx": {
+    "date": "2026-12-10",
+    "sha256": "28ced905aa23386509fa0359bd5aff750501c4cf122f23358dcb9adb6e1ad4d3"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/index.mdx": {
+    "date": "2026-11-29",
+    "sha256": "5afd83613616f4599d9856d97aa947bf0465e5cf9d352c3d65bd5651f231ad86"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/indirect.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6bb847f2a084d52b722b95422c85e5448092822412074c09bc7f37ebd455e55b"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/meta.json": {
+    "date": "2026-11-29",
+    "sha256": "b5e1f4ce9607e67921022bc56bbb04c5dacf916b1f4f7675c57147949a141958"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/offset.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6adc34bd5fd1bc05de0fd8091fdba8b5532b183f1c6b7f44b072d6c24a2cf4b4"
+  },
+  "docs-site/content/docs/reference/functions/reference-fns/single.mdx": {
+    "date": "2026-12-10",
+    "sha256": "031132a5ac7d85c0052efb871a69a2b697777d858fcafbcb6bdfc1c4395ca8d4"
+  },
+  "docs-site/content/docs/reference/functions/stats/avedev.mdx": {
+    "date": "2026-12-10",
+    "sha256": "46a20a95578dbe8125d4644e2e9d8c0a196883fb7dc3437f915cbed91de1d9ea"
+  },
+  "docs-site/content/docs/reference/functions/stats/averagea.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4dc8eb549f5eb4f78ce05d40eb5c5ae2ef51b4a869952f5b3168b623958ae1e2"
+  },
+  "docs-site/content/docs/reference/functions/stats/beta-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3e7f8a6b2a9f2913362619be1cf2f587885e8e2f321d4e2f6c01343010ba57ff"
+  },
+  "docs-site/content/docs/reference/functions/stats/beta-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e9aced976c5cbe0857a0dbc90f1120f6a64be5a5a2ba3afed3dae46afd507028"
+  },
+  "docs-site/content/docs/reference/functions/stats/betadist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "54c2757e791ab58dddb3a69005acb18c0169c1bb2c3f960c37a6e7fcf0fa1b09"
+  },
+  "docs-site/content/docs/reference/functions/stats/betainv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b6e731acaebd711ccf8828e41531292cb9dee2b81805db3ab6a3e073f9e339c0"
+  },
+  "docs-site/content/docs/reference/functions/stats/binom-dist-range.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2723145af0bb3ef83bafef5768f0655c0eb94a5e2876b2e07e18f8421f334eb9"
+  },
+  "docs-site/content/docs/reference/functions/stats/binom-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4811cfc42602ad4ee520d8280e481e6d05a25dbe707f28b813064dbe52b0be73"
+  },
+  "docs-site/content/docs/reference/functions/stats/binom-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "65bba595c433c400eabae387d18e1d6e7918e6446ff74241ce334250ca6c44aa"
+  },
+  "docs-site/content/docs/reference/functions/stats/chidist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3cf7f805b3fd66a28726693fd6abc3df22b2880c44943d14a5086c7d6502fc01"
+  },
+  "docs-site/content/docs/reference/functions/stats/chiinv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "eab362a21a5e2c3d9b44a8969c6adf593e53b064cc87911d0783cd46e420713c"
+  },
+  "docs-site/content/docs/reference/functions/stats/chisq-dist-rt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1806be26bea8ed29e8eced9918fc878314b030d603ff2dcfb001d91e2f9c1d96"
+  },
+  "docs-site/content/docs/reference/functions/stats/chisq-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3ad203cf9438447478c0a3d6c2f53e3cae876d463b7a1e2bc23ed5d43868ef9d"
+  },
+  "docs-site/content/docs/reference/functions/stats/chisq-inv-rt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7c8bbb1f3eb4e3d327a41123fa70649f2b57a7ee75c8901e01c750af67928919"
+  },
+  "docs-site/content/docs/reference/functions/stats/chisq-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9d3e8285c51f3cb30a105031e9a93f26f36ad942f105e7224bf40b2df785043a"
+  },
+  "docs-site/content/docs/reference/functions/stats/chisq-test.mdx": {
+    "date": "2026-12-10",
+    "sha256": "631d3410ddd4c4b477367fc65c58543109c297950b294d0ab205498710bd692d"
+  },
+  "docs-site/content/docs/reference/functions/stats/confidence-norm.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bb2e30a4762c73c0fb682d1852fb13ffc4ef5c3bf7716454a45054b54ef6bb9c"
+  },
+  "docs-site/content/docs/reference/functions/stats/confidence-t.mdx": {
+    "date": "2026-12-10",
+    "sha256": "73c0a0d304390a23e6e88931d2adbb1837b0a496bc0ccf9fcde96418e6ab31bc"
+  },
+  "docs-site/content/docs/reference/functions/stats/correl.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3c53b431c0b1f237b8ffd097340841780557f4bf63951f9dcb9dfa64dfd0a8da"
+  },
+  "docs-site/content/docs/reference/functions/stats/covariance-p.mdx": {
+    "date": "2026-12-10",
+    "sha256": "dbbd8132f8e4115826d4fb21c5f43a30709f1bd8d2fa11c02ec6ca5b56fbaa61"
+  },
+  "docs-site/content/docs/reference/functions/stats/covariance-s.mdx": {
+    "date": "2026-12-10",
+    "sha256": "04c946990f2c684f61011db284d0e2d4858711f1a59adf7aaf5a20116a291e46"
+  },
+  "docs-site/content/docs/reference/functions/stats/devsq.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e4ce6357cbe3deea675d7972e1746843c9fc7fd1e7b674c16ee1f33deee0358a"
+  },
+  "docs-site/content/docs/reference/functions/stats/expon-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9c876ee60d1723563600401c58b11f347fc4bb854b77444e344b85cdf97ee2ee"
+  },
+  "docs-site/content/docs/reference/functions/stats/f-dist-rt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d6886ba069a5f7a770e6e8c6b61a6718b3ed8c8b7b01fd90ceece771392451ce"
+  },
+  "docs-site/content/docs/reference/functions/stats/f-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "259feefb0785ba3408aca78c160fd33c2e21dfea7bc3c0c89156a02eb79e2796"
+  },
+  "docs-site/content/docs/reference/functions/stats/f-inv-rt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6261aa970487924ffcea6d97f6fce82ee41a664cde7fed6007b83d8fb6e10e7a"
+  },
+  "docs-site/content/docs/reference/functions/stats/f-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6cf8cf0fedbb04098d8f8b450278f8ba2ea8117cffdf4c2f0e96ed674aa77832"
+  },
+  "docs-site/content/docs/reference/functions/stats/f-test.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4170c3e8de27fc07291fc3b3146eabbeb224568a72ae873f6fb8a2af6c0103f4"
+  },
+  "docs-site/content/docs/reference/functions/stats/fdist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "834769aef68f5243704083981b580d3fbb1f877641d59f18f8beb48b60718b4a"
+  },
+  "docs-site/content/docs/reference/functions/stats/finv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "01a9c72da067413cc1c80dc3190046770f450be7356064520abf486d9d67f402"
+  },
+  "docs-site/content/docs/reference/functions/stats/fisher.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e00931e87b673d910c589627d1caa095ca2edfb2252b18e40bb0a3f33d5c6dca"
+  },
+  "docs-site/content/docs/reference/functions/stats/fisherinv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e1680cd88baaf507c55010c9e19726386449e1a46356070b15f716f0490c28cb"
+  },
+  "docs-site/content/docs/reference/functions/stats/forecast-linear.mdx": {
+    "date": "2026-12-10",
+    "sha256": "16dd76985fb31ece3528c393ac38ef91e7560e307d03491304dd5ccaab14e964"
+  },
+  "docs-site/content/docs/reference/functions/stats/frequency.mdx": {
+    "date": "2026-12-10",
+    "sha256": "228ec0f07e07d5f818011f1d9625453d9d913accd7525927fe42aa94df72fec7"
+  },
+  "docs-site/content/docs/reference/functions/stats/gamma-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e3f60d22a4235c86223caa97af19f195bcb5daf93047c76c44e86ab409722cc7"
+  },
+  "docs-site/content/docs/reference/functions/stats/gamma-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8d506889ff238fd39ff20673f2bf0a519c80f2c175977c28a53fedf0ffb2cc05"
+  },
+  "docs-site/content/docs/reference/functions/stats/gamma.mdx": {
+    "date": "2026-12-10",
+    "sha256": "dc5d32b575341b4ed28d9b443fcaddaf5147bc4b0326d30777354825bf7566af"
+  },
+  "docs-site/content/docs/reference/functions/stats/gammaln-precise.mdx": {
+    "date": "2026-12-10",
+    "sha256": "88f6863bcb0d3fcd4b5533b6890bf9d5468d45fb721fc3a39e47bc9cf9773b05"
+  },
+  "docs-site/content/docs/reference/functions/stats/gammaln.mdx": {
+    "date": "2026-12-10",
+    "sha256": "dc511b0e0484471db4bfe78e02dfb8cdfebdf350114aee3a2cee40282496f1d9"
+  },
+  "docs-site/content/docs/reference/functions/stats/gauss.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3738a94dcd49b31f9554658a2b54a705f8187fc970294f36d57c242affa0b90c"
+  },
+  "docs-site/content/docs/reference/functions/stats/geomean.mdx": {
+    "date": "2026-12-10",
+    "sha256": "69227a2b3629813d6863711939623889f0722e21095501f2597a0a9826da05ee"
+  },
+  "docs-site/content/docs/reference/functions/stats/growth.mdx": {
+    "date": "2026-12-10",
+    "sha256": "62aa55a93a408215bf20bde41187aabdda194f63bb207ba4280d56b8385d9163"
+  },
+  "docs-site/content/docs/reference/functions/stats/harmean.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c59d4b3926992df150fbb19febc95991390fc221315a191807587b17a903675a"
+  },
+  "docs-site/content/docs/reference/functions/stats/hypgeom-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "63aa7f1fa1467648a1fe4bfd910e4a69ee7fda5a2505e2f2363a85f108bfe25e"
+  },
+  "docs-site/content/docs/reference/functions/stats/hypgeomdist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bb49accc518fd63095f3b4aa684be2d428f4b4d0ab7684241993139b65f49e2f"
+  },
+  "docs-site/content/docs/reference/functions/stats/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "b2d5f1c178a726227ef9afac3b727d3a1945801671c6d1da9824b3adeb64ffb0"
+  },
+  "docs-site/content/docs/reference/functions/stats/intercept.mdx": {
+    "date": "2026-12-10",
+    "sha256": "41a32b32a360c1bdd0cae06ffd8af56bbc3063b9c7f9bd2a3eb3c9708a876d6f"
+  },
+  "docs-site/content/docs/reference/functions/stats/kurt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0709632039b8b318606ef510c59f9d3bb6fdc6e4fe24e7854ba4f16cbeaed346"
+  },
+  "docs-site/content/docs/reference/functions/stats/large.mdx": {
+    "date": "2026-12-10",
+    "sha256": "fd08a914222bfd7cb25c76514ad65ae20f3ab7c777645b40c395dc5a666898a6"
+  },
+  "docs-site/content/docs/reference/functions/stats/linest.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b1a4e79f02a83f22b80e5c8b647f7fd403ebbe04724d8eecf4efa55e097fa239"
+  },
+  "docs-site/content/docs/reference/functions/stats/logest.mdx": {
+    "date": "2026-12-10",
+    "sha256": "82e6079a73685b019ca16f98c007813ac6a68ffa0980ca7cb22b2efe8387ae63"
+  },
+  "docs-site/content/docs/reference/functions/stats/lognorm-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4b0e02e6f5a6595b481f601cec1a17fe03aaca4b982e5f2559c05ee5d704accb"
+  },
+  "docs-site/content/docs/reference/functions/stats/lognorm-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e21afa886bcbdf91fc26fb7d50d85d41147a429c2694e4ff0d9166a9663c2649"
+  },
+  "docs-site/content/docs/reference/functions/stats/lognormdist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1ce809bc9c08d3405f344968e518fad78054bf76a057ae4377ac15102652b90f"
+  },
+  "docs-site/content/docs/reference/functions/stats/maxa.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3c51fe0201b4a620d5d4fe715a613b078a780e1ce3a723d7e92142bcdb804bf4"
+  },
+  "docs-site/content/docs/reference/functions/stats/maxifs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "584fd55a509819a0ce7b57387e847d329b29982b92adfef8e526471de301dc05"
+  },
+  "docs-site/content/docs/reference/functions/stats/median.mdx": {
+    "date": "2026-12-10",
+    "sha256": "934fcd26821a8d671b39df77b3e9a20db8086e0367c512b2a57d0856c26b0089"
+  },
+  "docs-site/content/docs/reference/functions/stats/meta.json": {
+    "date": "2026-11-18",
+    "sha256": "bb0d845150074eb530f6f2f285ef9235e3f4c8fb36d1d22ba0bcc1ebad6448ec"
+  },
+  "docs-site/content/docs/reference/functions/stats/mina.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cfd6270c32272971c8234b1d2653019c59ec9145b65663c8d68407ac316d482d"
+  },
+  "docs-site/content/docs/reference/functions/stats/minifs.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2185ad50cd425813af9a425a7da610fee1c9aba5d3dd3b58b0ac0d522a207618"
+  },
+  "docs-site/content/docs/reference/functions/stats/mode-mult.mdx": {
+    "date": "2026-12-10",
+    "sha256": "589f23558172dfc92b921ae01267ad1ddba85edc96f807845b1a69e8e3794f34"
+  },
+  "docs-site/content/docs/reference/functions/stats/mode-sngl.mdx": {
+    "date": "2026-12-10",
+    "sha256": "03d27ac952ab2d3baffc1e12bb88d3634f8ac6f4467f52f93aa8d99704046299"
+  },
+  "docs-site/content/docs/reference/functions/stats/negbinom-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e85af6e4f5be6b1fbfb3699f74ba1a763f03cbd213deaae48fea8a3357b11bce"
+  },
+  "docs-site/content/docs/reference/functions/stats/negbinomdist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4d4578dd93af98dce835d001daa2ad61990303a0a57361ac5d1c8ff7499c05e8"
+  },
+  "docs-site/content/docs/reference/functions/stats/norm-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "33791435d81e0658d90b949b6f3ecf302d3ea5679c3b50110bc34758eb70f6ca"
+  },
+  "docs-site/content/docs/reference/functions/stats/norm-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8573bee896eb124e1d4d2bfa42809baa3154c77a5bb32cfc7bf39d140e0911c6"
+  },
+  "docs-site/content/docs/reference/functions/stats/norm-s-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7683cb84ad41cf7f7c8d3ee6613fad19235b055a8adca2af6c38a15b2056992b"
+  },
+  "docs-site/content/docs/reference/functions/stats/norm-s-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5e7be2c5f9f3ef495d2100be2399450bec6b4d4badfc83c871ee46440974b09a"
+  },
+  "docs-site/content/docs/reference/functions/stats/normsdist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b2578ac0ea0a51eba64ccb8f91e6f36d1b6cee3ba58d7f61d94c0f7016a822f0"
+  },
+  "docs-site/content/docs/reference/functions/stats/pearson.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a364496849ae85aba21f159d3b33523b717c4b1c4c94779b7fb11b880c9bac98"
+  },
+  "docs-site/content/docs/reference/functions/stats/percentile-exc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7b9507595747c0eb01cd77d3f565f665df196eb0ae55e298ed51fbf36c509c37"
+  },
+  "docs-site/content/docs/reference/functions/stats/percentile-inc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "49b78104c91fba6b902bd3b07c6b47a8bc19bbc1806b6a38e1042e3684c06be6"
+  },
+  "docs-site/content/docs/reference/functions/stats/percentrank-exc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "667ef49d25c7ca3ccce3365c791512a99a3cbc6df9cc90200057e4e668661122"
+  },
+  "docs-site/content/docs/reference/functions/stats/percentrank-inc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e16aeb24318f14b7474e07677f451bff462ba89d744834b1cf640955b97cb265"
+  },
+  "docs-site/content/docs/reference/functions/stats/phi.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6c8fc5d6b583527ed3e791c0a797a672b899f91544711920590e5ecc95955ef9"
+  },
+  "docs-site/content/docs/reference/functions/stats/poisson-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e738c3165084eeeb29fc084cd2fd3c38980886799b3f238fb180a1d44dbd36c2"
+  },
+  "docs-site/content/docs/reference/functions/stats/product.mdx": {
+    "date": "2026-12-10",
+    "sha256": "94f2e423490e52df9883ebf60441f332be9b54d2c077260637dd46946fb99250"
+  },
+  "docs-site/content/docs/reference/functions/stats/quartile-exc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "209e3620aa50fbcb1e43c8410e02d93e4f13157a87a7e80d44498eb95435f3c3"
+  },
+  "docs-site/content/docs/reference/functions/stats/quartile-inc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "aa279d8daccb4c1cbf48b7de08db7eb0011e2fbb40a670bdc25f8e3544589861"
+  },
+  "docs-site/content/docs/reference/functions/stats/rank-avg.mdx": {
+    "date": "2026-12-10",
+    "sha256": "93910be8e840f8ea8a247dd0d39c0cefd67ddaa722e9dcc6694ccdfd6b62db6d"
+  },
+  "docs-site/content/docs/reference/functions/stats/rank-eq.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d6f508c8712ae54798d26c65ac76e9b834bf8d9a6b5faf19c9d21d9bb8ef4bc6"
+  },
+  "docs-site/content/docs/reference/functions/stats/rsq.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b47d8d46f6c872ef403cb2875b879406cb2b51600d395902fd8b3241afd35eb2"
+  },
+  "docs-site/content/docs/reference/functions/stats/skew-p.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2a81f96eea5867c2566121a885310bf08eb72d4cb2f44c420f6161016306e79c"
+  },
+  "docs-site/content/docs/reference/functions/stats/skew.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b148fc1f2027c2e8c8044d994b9eb98204d16b0067c1c13fb50815d9f8a10f8f"
+  },
+  "docs-site/content/docs/reference/functions/stats/slope.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ad3b09132fc193198b98d785961bb3884125d87cb1777537a54f661f78c23228"
+  },
+  "docs-site/content/docs/reference/functions/stats/small.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5b0b53fda727ff12df8c903d9dc27baa639bcf04f436c02e2bdd55f94e27d398"
+  },
+  "docs-site/content/docs/reference/functions/stats/standardize.mdx": {
+    "date": "2026-12-10",
+    "sha256": "232406b7d103db8c3fc01fc4a902eb45dd092118f725e1deeeb97b50a961f64f"
+  },
+  "docs-site/content/docs/reference/functions/stats/stdev-p.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1308254617e66c5e6c2c417815364920b79d972606bf03e699230139a2a5288c"
+  },
+  "docs-site/content/docs/reference/functions/stats/stdev-s.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b816a29b304088988e07312ac809b7b8136a8d0631385366888f67cb400fd891"
+  },
+  "docs-site/content/docs/reference/functions/stats/stdeva.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4ccf86b48a1167364b2196bfd21683309231dabee1a78462521772a5722c8e8e"
+  },
+  "docs-site/content/docs/reference/functions/stats/stdevpa.mdx": {
+    "date": "2026-12-10",
+    "sha256": "df73d429fe17b3f23b63687c1c3a880ec5ea0089b746bd2f676b8d758351cbd1"
+  },
+  "docs-site/content/docs/reference/functions/stats/steyx.mdx": {
+    "date": "2026-12-10",
+    "sha256": "56035216b8658a1855961c83d0669594803ce67f93f257c5bdaca0d6e3b9221c"
+  },
+  "docs-site/content/docs/reference/functions/stats/t-dist-2t.mdx": {
+    "date": "2026-12-10",
+    "sha256": "289c7d508287d6141674c4c3ac05b1d669db980907d0ade78ced2060f63a1aef"
+  },
+  "docs-site/content/docs/reference/functions/stats/t-dist-rt.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6b860066c033364a27d79dc626b4dc7fdb7b8a7fc69be869ac06175230d6e4dd"
+  },
+  "docs-site/content/docs/reference/functions/stats/t-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "5415e0d23b7d50ceab5765969e8fb01b2144fbafc84b361c6d70783720fcc5ec"
+  },
+  "docs-site/content/docs/reference/functions/stats/t-inv-2t.mdx": {
+    "date": "2026-12-10",
+    "sha256": "7527f6be96c4e398c81ddf58de29b79d50076f2c24595bf6c90fb8d4d97a288b"
+  },
+  "docs-site/content/docs/reference/functions/stats/t-inv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e992558e5668324c9c5304bc46b526f8fcce67360cc7115f966ba0fdca08b7f8"
+  },
+  "docs-site/content/docs/reference/functions/stats/t-test.mdx": {
+    "date": "2026-12-10",
+    "sha256": "d9631d36ac79ae69bee08a1239a8830ce7442297ba0c390729a26002e9d51b6c"
+  },
+  "docs-site/content/docs/reference/functions/stats/tdist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "18c060044ce4ad062783f1eac79d69fd8c0e7a915b52064c665f56f1fc99f58f"
+  },
+  "docs-site/content/docs/reference/functions/stats/tinv.mdx": {
+    "date": "2026-12-10",
+    "sha256": "be40ccbc876dccbcecb2eb1c8b4c3abd3697eb49520a1eff251dde3fa79c9766"
+  },
+  "docs-site/content/docs/reference/functions/stats/trend.mdx": {
+    "date": "2026-12-10",
+    "sha256": "90f4fe369494585144e7607e054640c3a71a27b30b53cd66d0376075614007b9"
+  },
+  "docs-site/content/docs/reference/functions/stats/trimmean.mdx": {
+    "date": "2026-12-10",
+    "sha256": "40fbfcef3628af388aff652e861634d1fcffea9f439253062d7a0ff109855d0b"
+  },
+  "docs-site/content/docs/reference/functions/stats/var-p.mdx": {
+    "date": "2026-12-10",
+    "sha256": "89da5c415ed645ceed61fdba78626a8621ba4c3d1c39272e498072763540dfba"
+  },
+  "docs-site/content/docs/reference/functions/stats/var-s.mdx": {
+    "date": "2026-12-10",
+    "sha256": "189f7f4e23cba8d81877f5d7d33159ba949967a0bdecdaedf8f1fcf06616c40c"
+  },
+  "docs-site/content/docs/reference/functions/stats/vara.mdx": {
+    "date": "2026-12-10",
+    "sha256": "3a30b7ba8b0222cab1e47a10808e6f457a06169296ac29e91b64d02a3b577e69"
+  },
+  "docs-site/content/docs/reference/functions/stats/varpa.mdx": {
+    "date": "2026-12-10",
+    "sha256": "621d9f38f4e1717ce6f156221f9e698ffa114c70edddfdd8d3c0f49598b5fa7d"
+  },
+  "docs-site/content/docs/reference/functions/stats/weibull-dist.mdx": {
+    "date": "2026-12-10",
+    "sha256": "f66040d01bf4ebc67da5557757d71e4105d81ed259bc659f65b02bf2bf0ac8e4"
+  },
+  "docs-site/content/docs/reference/functions/stats/z-test.mdx": {
+    "date": "2026-12-10",
+    "sha256": "83315e47c104103896a115e565a2c021de6eb35d83d1a38be1a89cc99e7f208d"
+  },
+  "docs-site/content/docs/reference/functions/text/arraytotext.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8a8e15e2ca73035b43da0dc2fe352ddf09774eda026d4ca24462f6932e234c26"
+  },
+  "docs-site/content/docs/reference/functions/text/asc.mdx": {
+    "date": "2026-12-10",
+    "sha256": "bef6cd55dd9647a39de5719d6e283cb1a7e2a63928a9d908915f9d239a15c1df"
+  },
+  "docs-site/content/docs/reference/functions/text/char.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0b634caf9db80964c3bee075d0ba7ba4a6db56202953e96511884bf9d1f613ad"
+  },
+  "docs-site/content/docs/reference/functions/text/clean.mdx": {
+    "date": "2026-12-10",
+    "sha256": "92fab22d0f1b4d3c0e4ce3e05199700e4d09c797f83d52d88bf4ad4912d980b6"
+  },
+  "docs-site/content/docs/reference/functions/text/code.mdx": {
+    "date": "2026-12-10",
+    "sha256": "db92eafb65048f53bdb18a67dab9bb295b179319a495fcab128189679cf90d0f"
+  },
+  "docs-site/content/docs/reference/functions/text/concat.mdx": {
+    "date": "2026-12-10",
+    "sha256": "0458bd4bdb4ba94540c7d18829b97716ca69dd0849df111d4621bd054b72eddd"
+  },
+  "docs-site/content/docs/reference/functions/text/concatenate.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c4c261023cc912976db12884d17b3ad046aee3d298f7deaf91cbcb0bd67c563d"
+  },
+  "docs-site/content/docs/reference/functions/text/dollar.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2ce3cab3f28190fda96c36bb9358372cf2815fcb29e6ce717dc1d6491a1230b6"
+  },
+  "docs-site/content/docs/reference/functions/text/exact.mdx": {
+    "date": "2026-12-10",
+    "sha256": "789947c140f5cd55f9926a7ada608aa2299017ddec79f650910f90d94b55863c"
+  },
+  "docs-site/content/docs/reference/functions/text/find.mdx": {
+    "date": "2026-12-10",
+    "sha256": "45cdfab614df567664d66999a9e2f2ceff4533304cacf98e196cf7f5ac46faba"
+  },
+  "docs-site/content/docs/reference/functions/text/findb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "946d7f92022c53c997b584f6ca43296205d7071bf59c0df9bcbe58ef8012fd0a"
+  },
+  "docs-site/content/docs/reference/functions/text/fixed.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4615e98e1e379ac1b1327b015d2ae17b33f1e7f1870cdb578b7c28aa61787e6b"
+  },
+  "docs-site/content/docs/reference/functions/text/index.mdx": {
+    "date": "2026-11-18",
+    "sha256": "50bffdce6de31f7fe2fc6e3e276d001aea48fb016dabaed0c621fac20f651b9b"
+  },
+  "docs-site/content/docs/reference/functions/text/left.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cda82620ab056845285a1130fb6382f119514e772d4c36026684ae4dd98ee026"
+  },
+  "docs-site/content/docs/reference/functions/text/leftb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9ff11fa8ed70e2a7754e898baa4f5ad5dcf8353113b7bdf8f49b5ae835eab25a"
+  },
+  "docs-site/content/docs/reference/functions/text/len.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e39db8efbab782670659dfd48091dec3062557b40abf5672dc4cbb4a7b6266ff"
+  },
+  "docs-site/content/docs/reference/functions/text/lenb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "8630717dcbd17ea6bf2b33c76dbc4edf100070fe286afa57f88fef45b5f37527"
+  },
+  "docs-site/content/docs/reference/functions/text/lower.mdx": {
+    "date": "2026-12-10",
+    "sha256": "918634cc501eeb68b90172e0fc598f9a60aa55907491936132fcc7b57dbde583"
+  },
+  "docs-site/content/docs/reference/functions/text/meta.json": {
+    "date": "2026-05-19",
+    "sha256": "209ba7395c314f78b50ea5d1bd953ad89874c081112b95500cb98b1242c0ba4e"
+  },
+  "docs-site/content/docs/reference/functions/text/mid.mdx": {
+    "date": "2026-12-10",
+    "sha256": "92c41327df81668a55b37426356d529dc9299a7ed14d21cb71f8d850ab53cd6b"
+  },
+  "docs-site/content/docs/reference/functions/text/midb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "a1612f933ea2908a37ca88cfa1b27673deddc8b7d966a3ff830566fdc9cc7daa"
+  },
+  "docs-site/content/docs/reference/functions/text/numbervalue.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ea814c6302d9a760b0dfd47bcd916e35ca65a3dd6adb0a546ec648eca7d832a1"
+  },
+  "docs-site/content/docs/reference/functions/text/proper.mdx": {
+    "date": "2026-12-10",
+    "sha256": "93a21583eed36dfb876db18dbe8dda0aca32f9ac84960fe46f3ca2421fe52337"
+  },
+  "docs-site/content/docs/reference/functions/text/replace.mdx": {
+    "date": "2026-12-10",
+    "sha256": "cdd84020a61f910d51f61805aee53c487c4a150d779a894d24c4281aef863389"
+  },
+  "docs-site/content/docs/reference/functions/text/replaceb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "189d7c111851e08d597b911ea9c65bbaa5979e253e3e8c4ea3ed4c6a5fce092a"
+  },
+  "docs-site/content/docs/reference/functions/text/rept.mdx": {
+    "date": "2026-12-10",
+    "sha256": "e45f9965b8a6e2bce7da3564a01cc7a8a5a769f469e3b1313222bdb1d200a004"
+  },
+  "docs-site/content/docs/reference/functions/text/right.mdx": {
+    "date": "2026-12-10",
+    "sha256": "ac65c78fea18c06bf389a7bb0d53cf852f208964724c59bf312862ebd643c7e5"
+  },
+  "docs-site/content/docs/reference/functions/text/rightb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "1e7c8f411ed9197ad563dc282fc9d54df49b331d0f4d366b71bcbd9fbd8042b9"
+  },
+  "docs-site/content/docs/reference/functions/text/search.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4ea218fa16193095083c3db84a362dacbd8c0ddcfb4713d4e8669eab3b60831e"
+  },
+  "docs-site/content/docs/reference/functions/text/searchb.mdx": {
+    "date": "2026-12-10",
+    "sha256": "38d7a69d8499e146c9cfd807c967a00f9a570ed0b6388a024f2f1abda1b69722"
+  },
+  "docs-site/content/docs/reference/functions/text/substitute.mdx": {
+    "date": "2026-12-10",
+    "sha256": "759cd7fcdd58933d1a5d5e60130aed69b678fe56321c2a38806dec5722cefb0f"
+  },
+  "docs-site/content/docs/reference/functions/text/text.mdx": {
+    "date": "2026-12-10",
+    "sha256": "b468ab751f9cd389c1ea6579f2ee9a45c8c8cac99e893bdd5c0fe188d5ca83cc"
+  },
+  "docs-site/content/docs/reference/functions/text/textafter.mdx": {
+    "date": "2026-12-10",
+    "sha256": "c76044e0e933ebcfac5c48b446689b5d5157da477e78b609aee61235e7cbb816"
+  },
+  "docs-site/content/docs/reference/functions/text/textbefore.mdx": {
+    "date": "2026-12-10",
+    "sha256": "9543e57ef9ea6448d601ec700165dbd8c7d27d362958ccf37ab369bdfb40ba96"
+  },
+  "docs-site/content/docs/reference/functions/text/textjoin.mdx": {
+    "date": "2026-12-10",
+    "sha256": "efdfb9d945e0be630d70ddd7be0cd5488cd6baaca4f3d26d01a8a64a8ec74ee0"
+  },
+  "docs-site/content/docs/reference/functions/text/textsplit.mdx": {
+    "date": "2026-12-10",
+    "sha256": "98c6e597d2a0ab4c0a65ff9d5d4d0615e113b6c5a830dbe830528cc047004331"
+  },
+  "docs-site/content/docs/reference/functions/text/trim.mdx": {
+    "date": "2026-12-10",
+    "sha256": "4d1125ae989b4299c8b16adec9bc687edf8d0ad0643f5856b1933da7f13ab447"
+  },
+  "docs-site/content/docs/reference/functions/text/unichar.mdx": {
+    "date": "2026-12-10",
+    "sha256": "de86bc80d12406c95f8ca546f1c487a9f09ed4c463e8a97850e914e2ca2d7ee6"
+  },
+  "docs-site/content/docs/reference/functions/text/unicode.mdx": {
+    "date": "2026-12-10",
+    "sha256": "21eaa1ac639a9b6e38c1a741081440a11b9b5483feae3467c6fbc64d2c9f906c"
+  },
+  "docs-site/content/docs/reference/functions/text/upper.mdx": {
+    "date": "2026-12-10",
+    "sha256": "6433a49bbb121028a1699007a49df84b306e679636ef629e409ca9122c8d7b1a"
+  },
+  "docs-site/content/docs/reference/functions/text/value.mdx": {
+    "date": "2026-12-10",
+    "sha256": "2e3da7b95174d74540b2507d21f688ab37b1a51ba987b1a4fbac5dee93a6dbb3"
+  },
+  "docs-site/content/docs/reference/functions/text/valuetotext.mdx": {
+    "date": "2026-12-10",
+    "sha256": "68861385c4a4fa8ab6189955ab3077bc884f148a1b2eb110ce0c1f533e1146ff"
+  },
+  "docs-site/content/docs/reference/index.mdx": {
+    "date": "2026-06-10",
+    "sha256": "5b8523a94f90753c80908f7358bbdee76374c56ea141c466a7ab079d821491c2"
+  },
+  "docs-site/content/docs/reference/js-wasm-api-map.mdx": {
+    "date": "2026-11-28",
+    "sha256": "65084491e6d148285b88daa55b33ea1281a0cb0c426ec7afdbd987626b195ead"
+  },
+  "docs-site/content/docs/reference/meta.json": {
+    "date": "2026-06-10",
+    "sha256": "d50f4632f561d7dfb0e6bf9df85f805e6b2a096ed4e622f6fcd8574516625c5c"
+  },
+  "docs-site/content/docs/reference/python-api-map.mdx": {
+    "date": "2026-11-28",
+    "sha256": "9d29adefa7e04a93793929bc8831ae686a08e9b200b42744f3bc7184830c6fbd"
+  },
+  "docs-site/content/docs/reference/rust-api-map.mdx": {
+    "date": "2026-11-28",
+    "sha256": "11174a431277600f36a393864b488e5a51e578ec0489cc004da144571ed872c4"
+  },
+  "docs-site/content/docs/sheetport/index.mdx": {
+    "date": "2026-10-14",
+    "sha256": "28fe31862bfa7ba62fa013580c11dc60533a494f8f8c96d69976fe6df665579b"
+  },
+  "docs-site/content/docs/sheetport/manifest-format.mdx": {
+    "date": "2026-11-08",
+    "sha256": "a4ab927883180a008f28bf95f338368c4928d096f59af6d424ee55fa531e26c3"
+  },
+  "docs-site/content/docs/sheetport/meta.json": {
+    "date": "2026-02-23",
+    "sha256": "77ead2a2610165dfb6872b5b2014cfc9b8a0f852ff6baaed41c2380128226969"
+  },
+  "docs-site/content/docs/sheetport/quickstart.mdx": {
+    "date": "2026-11-28",
+    "sha256": "299a806daab36390ece754a147136443c3e309b8bb1a1767bef3c920121da1f6"
+  },
+  "docs-site/content/docs/sheetport/sessions-and-evaluation.mdx": {
+    "date": "2026-10-14",
+    "sha256": "17b075bbf5680d8e3785e21ebf9574d074e04de3ccbcfb2c6ec8b7d236c6566a"
+  },
+  "docs-site/content/docs/sheetport/what-is-sheetport.mdx": {
+    "date": "2026-10-14",
+    "sha256": "8fd58bf133ce3f9c7538d26ff68807bf74e410d133ec1fa4cad06cff1e897b6d"
+  },
+  "docs-site/public/home/feature-builtins-v1.png": {
+    "date": "2026-02-22",
+    "sha256": "36129ed188d8d8979dcbcc413a548ec8a7adc1d65c0c8398b03d08d1b4e9e2ff"
+  },
+  "docs-site/public/home/feature-extensibility-v1.png": {
+    "date": "2026-02-22",
+    "sha256": "b9e1ee0a40bda31af0eb6423d1c6da22b74f5893da4f1ec43267df64efac413f"
+  },
+  "docs-site/public/home/feature-recalc-v1.png": {
+    "date": "2026-02-22",
+    "sha256": "dbefc9b5ec10d940f6b01dba9a875490bf7a7e691da944f0f554add81902ed00"
+  },
+  "docs-site/public/home/hero-engine-core-v1.png": {
+    "date": "2026-02-22",
+    "sha256": "483064d7c4625ad4e796983ee91ad6825d0870334e7d93da4ab212a0c9a22468"
+  },
+  "docs-site/public/home/path-js-wasm-v1.png": {
+    "date": "2026-02-22",
+    "sha256": "6a5df8252c2cccde07aeed26785c02d5fb783f01760fdae792952030f8f59aaf"
+  },
+  "docs-site/public/home/path-python-v1.png": {
+    "date": "2026-02-22",
+    "sha256": "6959c7b261148ebc8064159870ea5a05cb6440bd74f55d4179148ff0832710cd"
+  },
+  "docs-site/public/home/path-rust-v1.png": {
+    "date": "2026-02-22",
+    "sha256": "cd4fe9853b7b33daff9557fc95d156ec1eef8bd88dbb37ce61f0e84aa0d83e55"
+  },
+  "docs-site/src/app/(home)/evaluate-excel-formulas-python/page.tsx": {
+    "date": "2026-07-08",
+    "sha256": "a7be35b9bc70f46d45f4012ba9f85560607e3bb63eb58a172077f0173caf7009"
+  },
+  "docs-site/src/app/(home)/page.tsx": {
+    "date": "2026-11-18",
+    "sha256": "324a8978cce1cf6195b442fb91c61edd77930ffb61dc70f479e2822f57aa4746"
+  },
+  "docs-site/src/app/(home)/spreadsheet-engine-for-ai-agents/page.tsx": {
+    "date": "2026-07-08",
+    "sha256": "253f85920b759983f91526746fe868db6217fbf69d446722cd1e8f967d204c6e"
+  },
+  "docs-site/src/app/formula-parser/page.client.tsx": {
+    "date": "2026-02-22",
+    "sha256": "c92c0a8b870f57d0918e43d02d9ed2b4a805164f8241c24105fea66027ef9081"
+  },
+  "docs-site/src/app/formula-parser/page.tsx": {
+    "date": "2026-07-07",
+    "sha256": "1f089fe1190501dcac8b601f45af1e0591f1d3d4bf5114e072b95ac961577153"
+  },
+  "docs-site/src/components/home/install-cta.tsx": {
+    "date": "2026-02-22",
+    "sha256": "6e15a22b2e5a7e3dfade3485ed8cc53437ee460aa4333b1e60a9930074831bcf"
+  },
+  "docs-site/src/components/home/workflow-tabs.tsx": {
+    "date": "2026-02-22",
+    "sha256": "0b3f6acce797930521c0d6297dcac886ac8874331fc242befbe9807f9177a3ad"
+  },
+  "docs-site/src/components/playground/formula-parser-tool.tsx": {
+    "date": "2026-11-08",
+    "sha256": "60d80b7bc3cbc6120473436e52ff2a4335b041b3be3bfbb8b1c08aae84bd4483"
+  },
+  "docs/agents.md": {
+    "date": "2026-10-09",
+    "sha256": "5d1a01e1da6192831ccc5584b892d9e04fc9b1547253c90939fef8ec82ab730d"
+  },
+  "docs/architecture/arrow-canonical-contract.md": {
+    "date": "2026-02-06",
+    "sha256": "b05a267c276ba663c9909cdb1e5a24cabcd1f09a2ef505fad4989a7076841b7c"
+  },
+  "docs/architecture/builtin-doc-comment-template.md": {
+    "date": "2026-02-22",
+    "sha256": "626398dafc0f487c9ffa2371b55447ee47e2cf719d8d6ed1c0008dfdc0f02d67"
+  },
+  "docs/architecture/builtin-docs-structured-metadata.md": {
+    "date": "2026-07-24",
+    "sha256": "7415a3fcc5846013989bd1aed04114ae70644bbc782bb2646c7422b40d31daf6"
+  },
+  "docs/architecture/extension-api-v1.md": {
+    "date": "2026-02-22",
+    "sha256": "7aa095413124a2ee93ede81f1e94c9e9753e6f221abd205d7e482e0d4c0f378e"
+  },
+  "docs/architecture/subtotal-aggregate-visibility-contract.md": {
+    "date": "2026-10-07",
+    "sha256": "c895341f78dcd8a6ce55429d235112c952d1fcbf1b33da13bdead247363f8565"
+  },
+  "docs/architecture/wasm-udf-runtime-architecture.md": {
+    "date": "2026-02-22",
+    "sha256": "6f4eaf3bfac4f2f6a6b45dec2f2010a61f3b5c49664a574295df01ed00d0a818"
+  },
+  "docs/cache-only-xlsx.md": {
+    "date": "2026-12-04",
+    "sha256": "9fb31e56152ab31e4baff29cc2913446e09e57b1eb16440ed0f08edf09f4be4d"
+  },
+  "docs/cli.md": {
+    "date": "2026-10-09",
+    "sha256": "adda03901ecf6c29406a8cbf17005d723dca6a17af87bebc259b44f194dc63f7"
+  },
+  "docs/compatibility.md": {
+    "date": "2026-10-07",
+    "sha256": "2fcb782f3a470e4269b6eb75a36ff2b526c1e652d9e47370636c03c04247e325"
+  },
+  "docs/json-workbook-format.md": {
+    "date": "2026-07-25",
+    "sha256": "0ee71112350a76fb3c393670b76e95c904e02e04652dc6e32069c7b60cebe4d7"
+  },
+  "docs/native-xlsx-migration.md": {
+    "date": "2026-10-25",
+    "sha256": "f383b60dffb511646e4e8444e0fae73f4b1b84ff52978072ca2ae852140a5234"
+  },
+  "docs/packaging-and-releases.md": {
+    "date": "2026-10-25",
+    "sha256": "63df12e1b99b641e2a4698bae78e80562b2fd53890600964212f50b92fb57902"
+  },
+  "docs/preparation-error-policy.md": {
+    "date": "2026-09-25",
+    "sha256": "8ba24935d0230ace4a59c0851cda8e3e5622fc18c4628fefedc60670c914e9b6"
+  },
+  "docs/testing/scenario-framework.md": {
+    "date": "2026-09-24",
+    "sha256": "405440ece846d89abc5ef2ea50819bf08ad09e0748ee1cabb12943462e6ff9ab"
+  },
+  "skills/formualizer-recalc/SKILL.md": {
+    "date": "2026-10-09",
+    "sha256": "e92e00ae489f8122b2ee10173db355f88d781457e18297056c75f3954ab81e12"
+  }
+}

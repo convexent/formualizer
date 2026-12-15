@@ -6,7 +6,8 @@ use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use arrow_array::Array;
 use chrono::{Datelike, NaiveDate, Weekday};
 use formualizer_common::{
-    DateSystem, ExcelError, LiteralValue, date_to_serial_for, try_serial_to_date_for,
+    DateSystem, ExcelError, ExcelErrorKind, LiteralValue, date_to_serial_for,
+    try_serial_to_date_for,
 };
 use formualizer_macros::func_caps;
 
@@ -28,13 +29,10 @@ fn weekday_index_from_serial(system: DateSystem, serial: i64) -> i64 {
     }
 }
 
-/// Day of year in a standard 365-day (non-leap) year.
-/// Feb 29 dates are clamped to Feb 28 (day 59).
+/// Day of year on a 365-day calendar with February 29 rolled to March 1.
 fn non_leap_day_of_year(month: u32, day: u32) -> i64 {
-    const CUM: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let capped = day.min(DAYS[(month - 1) as usize]);
-    CUM[(month - 1) as usize] + capped as i64
+    const DAYS_BEFORE_MONTH: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    DAYS_BEFORE_MONTH[(month - 1) as usize] + i64::from(day)
 }
 
 fn coerce_to_serial(arg: &ArgumentHandle, system: DateSystem) -> Result<f64, ExcelError> {
@@ -58,6 +56,8 @@ fn coerce_to_int(arg: &ArgumentHandle) -> Result<i64, ExcelError> {
 /// Returns the day-of-week index for a date serial with configurable numbering.
 ///
 /// # Remarks
+/// - A date argument may be text holding a date or time (`"10/26/1999"`, `"1999-10-26 14:05"`),
+///   read as its serial; text that is neither a number nor a date returns `#VALUE!`.
 /// - Default `return_type` is `1` (`Sunday=1` through `Saturday=7`).
 /// - Supported `return_type` values are `1`, `2`, `3`, `11`-`17`; unsupported values return `#NUM!`.
 /// - Input serials are interpreted with the workbook's date system (Excel 1900 or Excel 1904).
@@ -95,11 +95,14 @@ pub struct WeekdayFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: WEEKDAY(arg1: number@scalar, arg2...: number@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for WeekdayFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
+    fn family_kernel(&self) -> Option<crate::function::FamilyKernel> {
+        Some(crate::function::FamilyKernel::Weekday)
+    }
     fn name(&self) -> &'static str {
         "WEEKDAY"
     }
@@ -113,7 +116,7 @@ impl Function for WeekdayFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::date_serial_scalar(),
                 ArgSchema::number_lenient_scalar(),
             ]
         });
@@ -137,41 +140,54 @@ impl Function for WeekdayFn {
         } else {
             1
         };
-
-        // Compute weekday directly from serial number (not chrono) to correctly
-        // handle Excel's phantom Feb 29: 0=Sat, 1=Sun, 2=Mon, ..., 6=Fri
-        let d = weekday_index_from_serial(system, serial_int);
-
-        // Map return_type to the d-value of its starting day and whether 0-based
-        let (start_d, zero_based) = match return_type {
-            1 | 17 => (1i64, false), // Sun=1..Sat=7
-            2 | 11 => (2, false),    // Mon=1..Sun=7
-            3 => (2, true),          // Mon=0..Sun=6
-            12 => (3, false),        // Tue=1..Mon=7
-            13 => (4, false),        // Wed=1..Tue=7
-            14 => (5, false),        // Thu=1..Wed=7
-            15 => (6, false),        // Fri=1..Thu=7
-            16 => (0, false),        // Sat=1..Fri=7
-            _ => {
-                return Ok(CalcValue::Scalar(
-                    LiteralValue::Error(ExcelError::new_num()),
-                ));
-            }
-        };
-
-        let result = if zero_based {
-            (d - start_d + 7) % 7
-        } else {
-            (d - start_d + 7) % 7 + 1
-        };
-
-        Ok(CalcValue::Scalar(LiteralValue::Int(result)))
+        Ok(CalcValue::Scalar(weekday_of_serial(
+            system,
+            serial_int,
+            return_type,
+        )))
     }
+}
+
+/// `WEEKDAY` of a non-negative whole serial with `return_type` (the
+/// builtin's core; the family lift calls it on clean operands).
+pub(crate) fn weekday_of_serial(
+    system: DateSystem,
+    serial_int: i64,
+    return_type: i64,
+) -> LiteralValue {
+    // Compute weekday directly from serial number (not chrono) to correctly
+    // handle Excel's phantom Feb 29: 0=Sat, 1=Sun, 2=Mon, ..., 6=Fri
+    let d = weekday_index_from_serial(system, serial_int);
+
+    // Map return_type to the d-value of its starting day and whether 0-based
+    let (start_d, zero_based) = match return_type {
+        1 | 17 => (1i64, false), // Sun=1..Sat=7
+        2 | 11 => (2, false),    // Mon=1..Sun=7
+        3 => (2, true),          // Mon=0..Sun=6
+        12 => (3, false),        // Tue=1..Mon=7
+        13 => (4, false),        // Wed=1..Tue=7
+        14 => (5, false),        // Thu=1..Wed=7
+        15 => (6, false),        // Fri=1..Thu=7
+        16 => (0, false),        // Sat=1..Fri=7
+        _ => {
+            return LiteralValue::Error(ExcelError::new_num());
+        }
+    };
+
+    let result = if zero_based {
+        (d - start_d + 7) % 7
+    } else {
+        (d - start_d + 7) % 7 + 1
+    };
+
+    LiteralValue::Int(result)
 }
 
 /// Returns the week number of the year for a date serial.
 ///
 /// # Remarks
+/// - A date argument may be text holding a date or time (`"10/26/1999"`, `"1999-10-26 14:05"`),
+///   read as its serial; text that is neither a number nor a date returns `#VALUE!`.
 /// - Default `return_type` is `1` (week starts on Sunday).
 /// - Supported `return_type` values are `1`, `2`, `11`-`17`, and `21` (ISO week numbering).
 /// - Unsupported `return_type` values return `#NUM!`.
@@ -209,7 +225,7 @@ pub struct WeeknumFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: WEEKNUM(arg1: number@scalar, arg2...: number@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for WeeknumFn {
@@ -227,7 +243,7 @@ impl Function for WeeknumFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::date_serial_scalar(),
                 ArgSchema::number_lenient_scalar(),
             ]
         });
@@ -335,11 +351,15 @@ impl Function for WeeknumFn {
 /// Returns the difference between two dates in a requested unit.
 ///
 /// # Remarks
+/// - A date argument may be text holding a date or time (`"10/26/1999"`, `"1999-10-26 14:05"`),
+///   read as its serial; text that is neither a number nor a date returns `#VALUE!`.
 /// - Supported units are `"Y"`, `"M"`, `"D"`, `"MD"`, `"YM"`, and `"YD"`.
 /// - If `start_date > end_date`, the function returns `#NUM!`.
 /// - Unit matching is case-insensitive.
-/// - `"YD"` uses a Feb-29 normalization strategy that can differ slightly from Excel in edge cases.
 /// - Both endpoints are interpreted with the workbook's date system (Excel 1900 or Excel 1904).
+///
+/// # Differences from Excel
+/// With `"YD"`, Formualizer's February 29 normalization can give a different day count in leap-day edge cases.
 ///
 /// # Examples
 /// ```yaml,sandbox
@@ -372,11 +392,11 @@ pub struct DatedifFn;
 /// Max args: 3
 /// Variadic: false
 /// Signature: DATEDIF(arg1: number@scalar, arg2: number@scalar, arg3: any@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Caps: PURE, ELEMENTWISE
 /// [formualizer-docgen:schema:end]
 impl Function for DatedifFn {
-    func_caps!(PURE);
+    func_caps!(PURE, ELEMENTWISE);
     fn name(&self) -> &'static str {
         "DATEDIF"
     }
@@ -387,8 +407,8 @@ impl Function for DatedifFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::date_serial_scalar(),
+                ArgSchema::date_serial_scalar(),
                 ArgSchema::any(),
             ]
         });
@@ -487,8 +507,7 @@ impl Function for DatedifFn {
                 months
             }
             "YD" => {
-                // Days ignoring years: use day-of-year in a non-leap context
-                // to match Excel/LibreOffice behavior (consistent 365-day year)
+                // Compare the month and day on a common 365-day calendar.
                 let start_doy = non_leap_day_of_year(start_date.month(), start_date.day());
                 let end_doy = non_leap_day_of_year(end_date.month(), end_date.day());
                 if end_doy >= start_doy {
@@ -608,59 +627,166 @@ fn is_weekend_masked(date: &NaiveDate, mask: &WeekendMask) -> bool {
 }
 
 /// Collect holiday dates from argument(s) starting at `arg_start`.
-/// Handles scalars, inline arrays, and range references.
-/// Silently skips non-numeric / empty cells (matching Excel behavior).
+/// Handles scalars (including format-annotated date scalars), inline arrays,
+/// and range references. Date text (`'10/27/1999`) is a holiday, as in Excel;
+/// other text, booleans, and empty cells are skipped; errors are propagated.
 fn collect_holidays(
     args: &[ArgumentHandle],
     arg_start: usize,
     system: DateSystem,
-) -> Vec<NaiveDate> {
+) -> Result<Vec<NaiveDate>, ExcelError> {
     let mut holidays = Vec::new();
     for arg in args.iter().skip(arg_start) {
-        match arg.value() {
-            Ok(CalcValue::Scalar(lit)) => {
-                collect_holidays_from_literal(&lit, &mut holidays, system)
+        if arg.is_omitted() {
+            continue;
+        }
+        match arg.value()? {
+            CalcValue::Scalar(lit) | CalcValue::AnnotatedScalar(lit, _) => {
+                collect_holidays_from_literal(&lit, &mut holidays, system)?;
             }
-            Ok(CalcValue::Range(rv)) => {
-                if let Ok(slices) = rv.numbers_slices().collect::<Result<Vec<_>, _>>() {
-                    for (_row_start, _row_len, cols) in slices {
-                        for col in cols {
-                            let len = col.len();
-                            let values = col.values();
-                            for i in 0..len {
-                                if !col.is_null(i)
-                                    && let Ok(d) = try_serial_to_date_for(system, values[i])
-                                {
-                                    holidays.push(d);
-                                }
+            CalcValue::Range(rv) => {
+                let mut first_err: Option<ExcelError> = None;
+                rv.try_for_each_error_piece(4096, &mut |col| {
+                    if col.null_count() < col.len() {
+                        for i in 0..col.len() {
+                            if !col.is_null(i) {
+                                first_err = Some(ExcelError::new(
+                                    crate::arrow_store::unmap_error_code(col.value(i)),
+                                ));
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
+                })?;
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+
+                for slice in rv.numbers_slices() {
+                    let (_row_start, _row_len, cols) = slice?;
+                    for col in cols {
+                        let len = col.len();
+                        let values = col.values();
+                        for i in 0..len {
+                            if !col.is_null(i)
+                                && let Ok(d) = try_serial_to_date_for(system, values[i])
+                            {
+                                holidays.push(d);
+                            }
+                        }
+                    }
+                }
+                for slice in rv.text_slices() {
+                    let (_row_start, _row_len, cols) = slice?;
+                    for col in cols {
+                        let Some(text) = col.as_any().downcast_ref::<arrow_array::StringArray>()
+                        else {
+                            continue;
+                        };
+                        for i in 0..text.len() {
+                            if !text.is_null(i)
+                                && let Some(d) = date_text_to_date(text.value(i), system)
+                            {
+                                holidays.push(d);
                             }
                         }
                     }
                 }
             }
-            _ => {}
+            CalcValue::Callable(_) => {
+                return Err(ExcelError::new(ExcelErrorKind::Calc)
+                    .with_message("LAMBDA value must be invoked"));
+            }
         }
     }
     holidays.sort_unstable();
     holidays.dedup();
-    holidays
+    Ok(holidays)
 }
 
-fn collect_holidays_from_literal(lit: &LiteralValue, out: &mut Vec<NaiveDate>, system: DateSystem) {
+/// Convert `collect_holidays` errors into a scalar error value while keeping
+/// cancellation as an `Err`.
+/// The date `days` working days after `start` (before it when negative),
+/// where `is_workday` excludes weekends and holidays. A result outside the
+/// date system's range is `#NUM!`; that is decided before stepping when even
+/// `days` calendar days would leave the range, so the walk is never longer
+/// than the range itself.
+fn step_workdays(
+    start: NaiveDate,
+    days: i64,
+    system: DateSystem,
+    ctx: &dyn FunctionContext<'_>,
+    is_workday: impl Fn(&NaiveDate) -> bool,
+) -> Result<NaiveDate, ExcelError> {
+    let forward = days >= 0;
+    let limit = if forward {
+        try_serial_to_date_for(system, formualizer_common::max_excel_serial_for(system))?
+    } else {
+        try_serial_to_date_for(system, 0.0)?
+    };
+    let room = if forward {
+        (limit - start).num_days()
+    } else {
+        (start - limit).num_days()
+    };
+    let mut remaining = days.unsigned_abs();
+    if remaining > u64::try_from(room).unwrap_or(0) {
+        return Err(ExcelError::new_num());
+    }
+    let mut poll = crate::builtins::utils::WorkPoll::new(ctx.cancellation_token());
+    let mut current = start;
+    while remaining > 0 {
+        if current == limit {
+            return Err(ExcelError::new_num());
+        }
+        poll.tick()?;
+        current = if forward {
+            current.succ_opt()
+        } else {
+            current.pred_opt()
+        }
+        .ok_or_else(ExcelError::new_num)?;
+        if is_workday(&current) {
+            remaining -= 1;
+        }
+    }
+    Ok(current)
+}
+
+fn collect_holidays_or_scalar_error(
+    args: &[ArgumentHandle],
+    arg_start: usize,
+    system: DateSystem,
+) -> Result<Result<Vec<NaiveDate>, CalcValue<'static>>, ExcelError> {
+    match collect_holidays(args, arg_start, system) {
+        Ok(holidays) => Ok(Ok(holidays)),
+        Err(e) if e.kind == ExcelErrorKind::Cancelled => Err(e),
+        Err(e) => Ok(Err(CalcValue::Scalar(LiteralValue::Error(e)))),
+    }
+}
+
+fn collect_holidays_from_literal(
+    lit: &LiteralValue,
+    out: &mut Vec<NaiveDate>,
+    system: DateSystem,
+) -> Result<(), ExcelError> {
     match lit {
         LiteralValue::Array(rows) => {
             for row in rows {
                 for cell in row {
-                    collect_holidays_from_literal(cell, out, system);
+                    collect_holidays_from_literal(cell, out, system)?;
                 }
             }
         }
+        LiteralValue::Error(e) => return Err(e.clone()),
         _ => {
             if let Some(d) = literal_to_date(lit, system) {
                 out.push(d);
             }
         }
     }
+    Ok(())
 }
 
 fn literal_to_date(lit: &LiteralValue, system: DateSystem) -> Option<NaiveDate> {
@@ -669,17 +795,25 @@ fn literal_to_date(lit: &LiteralValue, system: DateSystem) -> Option<NaiveDate> 
         LiteralValue::Int(i) => try_serial_to_date_for(system, *i as f64).ok(),
         LiteralValue::Date(d) => Some(*d),
         LiteralValue::DateTime(dt) => Some(dt.date()),
+        LiteralValue::Text(s) => date_text_to_date(s, system),
         _ => None,
     }
+}
+
+fn date_text_to_date(text: &str, system: DateSystem) -> Option<NaiveDate> {
+    let serial = crate::coercion::date_text_serial(system, text)?;
+    try_serial_to_date_for(system, serial).ok()
 }
 
 /// Returns the number of weekday business days between two dates, inclusive.
 ///
 /// # Remarks
+/// - A date argument may be text holding a date or time (`"10/26/1999"`, `"1999-10-26 14:05"`),
+///   read as its serial; text that is neither a number nor a date returns `#VALUE!`.
 /// - Weekends are fixed to Saturday and Sunday.
 /// - If `start_date > end_date`, the result is negative.
 /// - Optional `holidays` arguments are excluded from the count and may be provided as scalars,
-///   inline arrays, or ranges.
+///   inline arrays, or ranges of date values, serials, or date text.
 /// - Serials are interpreted with the workbook's date system (Excel 1900 or Excel 1904); the
 ///   weekend days depend on the calendar dates the serials denote, which differ per system.
 ///
@@ -703,7 +837,7 @@ fn literal_to_date(lit: &LiteralValue, system: DateSystem) -> Option<NaiveDate> 
 ///   - DAYS
 /// faq:
 ///   - q: "Can I exclude custom holidays in NETWORKDAYS?"
-///     a: "Yes. Additional arguments can provide holiday serials, arrays, or ranges to exclude from the weekday count."
+///     a: "Yes. Additional arguments can provide holiday serials or date text, as scalars, arrays, or ranges, to exclude from the weekday count."
 /// ```
 #[derive(Debug)]
 pub struct NetworkdaysFn;
@@ -714,7 +848,7 @@ pub struct NetworkdaysFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: NETWORKDAYS(arg1: number@scalar, arg2: number@scalar, arg3...: any@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for NetworkdaysFn {
@@ -732,8 +866,8 @@ impl Function for NetworkdaysFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::date_serial_scalar(),
+                ArgSchema::date_serial_scalar(),
                 ArgSchema::any(), // holidays (optional)
             ]
         });
@@ -751,7 +885,10 @@ impl Function for NetworkdaysFn {
         let start_date = try_serial_to_date_for(system, start_serial)?;
         let end_date = try_serial_to_date_for(system, end_serial)?;
 
-        let holidays = collect_holidays(args, 2, system);
+        let holidays = match collect_holidays_or_scalar_error(args, 2, system)? {
+            Ok(h) => h,
+            Err(err_val) => return Ok(err_val),
+        };
 
         let (start, end, sign) = if start_date <= end_date {
             (start_date, end_date, 1i64)
@@ -761,11 +898,16 @@ impl Function for NetworkdaysFn {
 
         let mut count = 0i64;
         let mut current = start;
+        let mut poll = crate::builtins::utils::WorkPoll::new(ctx.cancellation_token());
         while current <= end {
+            poll.tick()?;
             if !is_weekend(&current) && holidays.binary_search(&current).is_err() {
                 count += 1;
             }
-            current = current.succ_opt().unwrap_or(current);
+            let Some(next) = current.succ_opt() else {
+                break;
+            };
+            current = next;
         }
 
         Ok(CalcValue::Scalar(LiteralValue::Int(count * sign)))
@@ -775,10 +917,12 @@ impl Function for NetworkdaysFn {
 /// Returns the date serial that is a given number of weekdays from a start date.
 ///
 /// # Remarks
+/// - A date argument may be text holding a date or time (`"10/26/1999"`, `"1999-10-26 14:05"`),
+///   read as its serial; text that is neither a number nor a date returns `#VALUE!`.
 /// - Positive `days` moves forward; negative `days` moves backward.
 /// - Weekends are fixed to Saturday and Sunday.
 /// - Optional `holidays` arguments are excluded and may be provided as scalars, inline arrays,
-///   or ranges.
+///   or ranges of date values, serials, or date text.
 /// - Input and output serials use the workbook's date system (Excel 1900 or Excel 1904).
 ///
 /// # Examples
@@ -812,7 +956,7 @@ pub struct WorkdayFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: WORKDAY(arg1: number@scalar, arg2: number@scalar, arg3...: any@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for WorkdayFn {
@@ -830,7 +974,7 @@ impl Function for WorkdayFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::date_serial_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::any(), // holidays (optional)
             ]
@@ -848,23 +992,14 @@ impl Function for WorkdayFn {
 
         let start_date = try_serial_to_date_for(system, start_serial)?;
 
-        let holidays = collect_holidays(args, 2, system);
+        let holidays = match collect_holidays_or_scalar_error(args, 2, system)? {
+            Ok(h) => h,
+            Err(err_val) => return Ok(err_val),
+        };
 
-        let mut current = start_date;
-        let mut remaining = days.abs();
-        let direction: i64 = if days >= 0 { 1 } else { -1 };
-
-        while remaining > 0 {
-            current = if direction > 0 {
-                current.succ_opt().ok_or_else(ExcelError::new_num)?
-            } else {
-                current.pred_opt().ok_or_else(ExcelError::new_num)?
-            };
-
-            if !is_weekend(&current) && holidays.binary_search(&current).is_err() {
-                remaining -= 1;
-            }
-        }
+        let current = step_workdays(start_date, days, system, ctx, |current| {
+            !is_weekend(current) && holidays.binary_search(current).is_err()
+        })?;
 
         Ok(CalcValue::Scalar(LiteralValue::Number(date_to_serial_for(
             system, &current,
@@ -875,9 +1010,12 @@ impl Function for WorkdayFn {
 /// Returns the number of working days between two dates with configurable weekends.
 ///
 /// # Remarks
+/// - A date argument may be text holding a date or time (`"10/26/1999"`, `"1999-10-26 14:05"`),
+///   read as its serial; text that is neither a number nor a date returns `#VALUE!`.
 /// - The `weekend` argument can be a number code (1-7, 11-17) or a 7-character string
 ///   of `0`s and `1`s (Mon-Sun, `1` = weekend day). Default is `1` (Sat/Sun).
-/// - The optional `holidays` argument accepts a range or array of date serials to exclude.
+/// - The optional `holidays` argument accepts a range or array of date values, serials, or date
+///   text to exclude.
 /// - If `start_date > end_date`, the result is negative.
 /// - A weekend string of all `1`s (no workdays) returns `#VALUE!`.
 ///
@@ -922,7 +1060,7 @@ pub struct NetworkdaysIntlFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: NETWORKDAYS.INTL(arg1: number@scalar, arg2: number@scalar, arg3: any@scalar, arg4...: any@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for NetworkdaysIntlFn {
@@ -940,10 +1078,10 @@ impl Function for NetworkdaysIntlFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(), // start_date
-                ArgSchema::number_lenient_scalar(), // end_date
-                ArgSchema::any(),                   // weekend (optional)
-                ArgSchema::any(),                   // holidays (optional)
+                ArgSchema::date_serial_scalar(), // start_date
+                ArgSchema::date_serial_scalar(), // end_date
+                ArgSchema::any(),                // weekend (optional)
+                ArgSchema::any(),                // holidays (optional)
             ]
         });
         &SCHEMA[..]
@@ -974,7 +1112,10 @@ impl Function for NetworkdaysIntlFn {
             DEFAULT_WEEKEND_MASK
         };
 
-        let holidays = collect_holidays(args, 3, system);
+        let holidays = match collect_holidays_or_scalar_error(args, 3, system)? {
+            Ok(h) => h,
+            Err(err_val) => return Ok(err_val),
+        };
 
         let (start, end, sign) = if start_date <= end_date {
             (start_date, end_date, 1i64)
@@ -984,11 +1125,16 @@ impl Function for NetworkdaysIntlFn {
 
         let mut count = 0i64;
         let mut current = start;
+        let mut poll = crate::builtins::utils::WorkPoll::new(ctx.cancellation_token());
         while current <= end {
+            poll.tick()?;
             if !is_weekend_masked(&current, &mask) && holidays.binary_search(&current).is_err() {
                 count += 1;
             }
-            current = current.succ_opt().unwrap_or(current);
+            let Some(next) = current.succ_opt() else {
+                break;
+            };
+            current = next;
         }
 
         Ok(CalcValue::Scalar(LiteralValue::Int(count * sign)))
@@ -999,10 +1145,13 @@ impl Function for NetworkdaysIntlFn {
 /// with configurable weekends.
 ///
 /// # Remarks
+/// - A date argument may be text holding a date or time (`"10/26/1999"`, `"1999-10-26 14:05"`),
+///   read as its serial; text that is neither a number nor a date returns `#VALUE!`.
 /// - Positive `days` moves forward; negative `days` moves backward.
 /// - The `weekend` argument can be a number code (1-7, 11-17) or a 7-character string
 ///   of `0`s and `1`s (Mon-Sun, `1` = weekend day). Default is `1` (Sat/Sun).
-/// - The optional `holidays` argument accepts a range or array of date serials to exclude.
+/// - The optional `holidays` argument accepts a range or array of date values, serials, or date
+///   text to exclude.
 /// - A weekend string of all `1`s (no workdays) returns `#VALUE!`.
 ///
 /// # Examples
@@ -1046,7 +1195,7 @@ pub struct WorkdayIntlFn;
 /// Max args: variadic
 /// Variadic: true
 /// Signature: WORKDAY.INTL(arg1: number@scalar, arg2: number@scalar, arg3: any@scalar, arg4...: any@scalar)
-/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
+/// Arg schema: arg1{kinds=number,required=true,shape=scalar,by_ref=false,coercion=DateTimeSerial,max=None,repeating=None,default=false}; arg2{kinds=number,required=true,shape=scalar,by_ref=false,coercion=NumberLenientText,max=None,repeating=None,default=false}; arg3{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}; arg4{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
 /// Caps: PURE
 /// [formualizer-docgen:schema:end]
 impl Function for WorkdayIntlFn {
@@ -1064,7 +1213,7 @@ impl Function for WorkdayIntlFn {
         use std::sync::LazyLock;
         static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
             vec![
-                ArgSchema::number_lenient_scalar(), // start_date
+                ArgSchema::date_serial_scalar(),    // start_date
                 ArgSchema::number_lenient_scalar(), // days
                 ArgSchema::any(),                   // weekend (optional)
                 ArgSchema::any(),                   // holidays (optional)
@@ -1097,23 +1246,14 @@ impl Function for WorkdayIntlFn {
             DEFAULT_WEEKEND_MASK
         };
 
-        let holidays = collect_holidays(args, 3, system);
+        let holidays = match collect_holidays_or_scalar_error(args, 3, system)? {
+            Ok(h) => h,
+            Err(err_val) => return Ok(err_val),
+        };
 
-        let mut current = start_date;
-        let mut remaining = days.abs();
-        let direction: i64 = if days >= 0 { 1 } else { -1 };
-
-        while remaining > 0 {
-            current = if direction > 0 {
-                current.succ_opt().ok_or_else(ExcelError::new_num)?
-            } else {
-                current.pred_opt().ok_or_else(ExcelError::new_num)?
-            };
-
-            if !is_weekend_masked(&current, &mask) && holidays.binary_search(&current).is_err() {
-                remaining -= 1;
-            }
-        }
+        let current = step_workdays(start_date, days, system, ctx, |current| {
+            !is_weekend_masked(current, &mask) && holidays.binary_search(current).is_err()
+        })?;
 
         Ok(CalcValue::Scalar(LiteralValue::Number(date_to_serial_for(
             system, &current,
@@ -1690,5 +1830,404 @@ mod tests {
             eval_weekday_formula(DateSystem::Excel1904, "=WEEKNUM(0,21)"),
             LiteralValue::Int(53)
         );
+    }
+
+    #[test]
+    fn holiday_date_cells_single_and_range_593() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        // Formula-produced date cells: A1 = 2024-01-08 (Mon), A2 = 2024-01-03 (Wed)
+        engine
+            .set_cell_formula("Sheet1", 1, 1, parse("=DATE(2024,1,8)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 2, 1, parse("=DATE(2024,1,3)").unwrap())
+            .unwrap();
+        // Stored LiteralValue::Date and DateTime cells: B1 = 2024-01-08, B2 = 2024-01-03 14:30
+        engine
+            .set_cell_value(
+                "Sheet1",
+                1,
+                2,
+                LiteralValue::Date(NaiveDate::from_ymd_opt(2024, 1, 8).unwrap()),
+            )
+            .unwrap();
+        engine
+            .set_cell_value(
+                "Sheet1",
+                2,
+                2,
+                LiteralValue::DateTime(
+                    NaiveDate::from_ymd_opt(2024, 1, 3)
+                        .unwrap()
+                        .and_hms_opt(14, 30, 0)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let cases = [
+            // WORKDAY: 2024-01-05 (Fri) + 1 workday, skipping Mon 2024-01-08 => Tue 2024-01-09 (45300)
+            ("=WORKDAY(DATE(2024,1,5),1,A1)", 45300.0),
+            ("=WORKDAY(DATE(2024,1,5),1,A1:A1)", 45300.0),
+            ("=WORKDAY(DATE(2024,1,5),1,B1)", 45300.0),
+            ("=WORKDAY(DATE(2024,1,5),1,B1:B1)", 45300.0),
+            ("=WORKDAY(DATE(2024,1,5),1,DATE(2024,1,8))", 45300.0),
+            // WORKDAY.INTL: weekend=11 (Sun only). 2024-01-05 (Fri) + 2 workdays: Sat (1), Mon holiday skipped, Tue (2) => 45300
+            ("=WORKDAY.INTL(DATE(2024,1,5),2,11,A1)", 45300.0),
+            ("=WORKDAY.INTL(DATE(2024,1,5),2,11,A1:A1)", 45300.0),
+            ("=WORKDAY.INTL(DATE(2024,1,5),2,11,B1)", 45300.0),
+            ("=WORKDAY.INTL(DATE(2024,1,5),2,11,DATE(2024,1,8))", 45300.0),
+            // NETWORKDAYS: 2024-01-01..2024-01-07 (5 weekdays), minus Wed 2024-01-03 => 4
+            ("=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),A2)", 4.0),
+            ("=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),A2:A2)", 4.0),
+            ("=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),B2)", 4.0),
+            ("=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),B2:B2)", 4.0),
+            (
+                "=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),DATE(2024,1,3))",
+                4.0,
+            ),
+            // NETWORKDAYS.INTL: weekend=11 (Sun only, 6 workdays), minus Wed 2024-01-03 => 5
+            (
+                "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11,A2)",
+                5.0,
+            ),
+            (
+                "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11,A2:A2)",
+                5.0,
+            ),
+            (
+                "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11,B2)",
+                5.0,
+            ),
+            (
+                "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11,DATE(2024,1,3))",
+                5.0,
+            ),
+        ];
+
+        for (idx, (formula, _)) in cases.iter().enumerate() {
+            engine
+                .set_cell_formula("Sheet1", idx as u32 + 1, 5, parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+
+        for (idx, (formula, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                engine.get_cell_value("Sheet1", idx as u32 + 1, 5),
+                Some(LiteralValue::Number(*expected)),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn holiday_scalar_date_and_datetime_literals_work() {
+        let wb = TestWorkbook::new()
+            .with_function(std::sync::Arc::new(WorkdayFn))
+            .with_function(std::sync::Arc::new(WorkdayIntlFn))
+            .with_function(std::sync::Arc::new(NetworkdaysFn))
+            .with_function(std::sync::Arc::new(NetworkdaysIntlFn));
+        let ctx = interp(&wb);
+
+        let fri = lit(LiteralValue::Date(
+            NaiveDate::from_ymd_opt(2024, 1, 5).unwrap(),
+        ));
+        let mon_date = lit(LiteralValue::Date(
+            NaiveDate::from_ymd_opt(2024, 1, 8).unwrap(),
+        ));
+        let mon_dt = lit(LiteralValue::DateTime(
+            NaiveDate::from_ymd_opt(2024, 1, 8)
+                .unwrap()
+                .and_hms_opt(15, 45, 0)
+                .unwrap(),
+        ));
+        let one = lit(LiteralValue::Int(1));
+        let two = lit(LiteralValue::Int(2));
+        let wk11 = lit(LiteralValue::Int(11));
+
+        let workday = ctx.context.get_function("", "WORKDAY").unwrap();
+        assert_eq!(
+            workday
+                .dispatch(
+                    &[
+                        ArgumentHandle::new(&fri, &ctx),
+                        ArgumentHandle::new(&one, &ctx),
+                        ArgumentHandle::new(&mon_date, &ctx),
+                    ],
+                    &ctx.function_context(None),
+                )
+                .unwrap()
+                .into_literal(),
+            LiteralValue::Number(45300.0)
+        );
+        assert_eq!(
+            workday
+                .dispatch(
+                    &[
+                        ArgumentHandle::new(&fri, &ctx),
+                        ArgumentHandle::new(&one, &ctx),
+                        ArgumentHandle::new(&mon_dt, &ctx),
+                    ],
+                    &ctx.function_context(None),
+                )
+                .unwrap()
+                .into_literal(),
+            LiteralValue::Number(45300.0)
+        );
+
+        let workday_intl = ctx.context.get_function("", "WORKDAY.INTL").unwrap();
+        assert_eq!(
+            workday_intl
+                .dispatch(
+                    &[
+                        ArgumentHandle::new(&fri, &ctx),
+                        ArgumentHandle::new(&two, &ctx),
+                        ArgumentHandle::new(&wk11, &ctx),
+                        ArgumentHandle::new(&mon_dt, &ctx),
+                    ],
+                    &ctx.function_context(None),
+                )
+                .unwrap()
+                .into_literal(),
+            LiteralValue::Number(45300.0)
+        );
+    }
+
+    #[test]
+    fn holiday_mixed_ranges_and_error_propagation() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        // A1:A7 mixed holiday range for Jan 1..Jan 7 2024 (5 weekdays):
+        // A1: numeric serial for 2024-01-01 (Mon)
+        // A2: LiteralValue::Date for 2024-01-02 (Tue)
+        // A3: =DATE(2024,1,3) (Wed)
+        // A4: LiteralValue::DateTime for 2024-01-04 09:15 (Thu)
+        // A5: date text "2024-01-05" (Fri) -> actually test non-date text below too
+        // Let's keep Fri 2024-01-05 working so mixed range leaves 1 workday:
+        // A5: non-date text "holiday label" (skipped)
+        // A6: Empty (skipped)
+        // A7: Boolean TRUE (skipped)
+        engine
+            .set_cell_value("Sheet1", 1, 1, LiteralValue::Number(45292.0))
+            .unwrap();
+        engine
+            .set_cell_value(
+                "Sheet1",
+                2,
+                1,
+                LiteralValue::Date(NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()),
+            )
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 3, 1, parse("=DATE(2024,1,3)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_value(
+                "Sheet1",
+                4,
+                1,
+                LiteralValue::DateTime(
+                    NaiveDate::from_ymd_opt(2024, 1, 4)
+                        .unwrap()
+                        .and_hms_opt(9, 15, 0)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 5, 1, LiteralValue::Text("not a date".into()))
+            .unwrap();
+        // A6 intentionally blank
+        engine
+            .set_cell_value("Sheet1", 7, 1, LiteralValue::Boolean(true))
+            .unwrap();
+        // A8: date text "2024-01-05"
+        engine
+            .set_cell_value("Sheet1", 8, 1, LiteralValue::Text("2024-01-05".into()))
+            .unwrap();
+
+        // Error cells in column B
+        engine
+            .set_cell_formula("Sheet1", 1, 2, parse("=DATE(2024,1,3)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 2, 2, parse("=1/0").unwrap())
+            .unwrap();
+        engine
+            .set_cell_value(
+                "Sheet1",
+                3,
+                2,
+                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
+            )
+            .unwrap();
+
+        let formulas = [
+            // A1:A7 excludes Mon..Thu, leaves Fri => 1 workday
+            (
+                "=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),A1:A7)",
+                LiteralValue::Number(1.0),
+            ),
+            // A1:A8 also excludes Fri via date text => 0 workdays
+            (
+                "=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),A1:A8)",
+                LiteralValue::Number(0.0),
+            ),
+            // WORKDAY from 2024-01-01 by 1 workday over A1:A7 => skips Mon..Thu, lands on Fri 2024-01-05 (45296)
+            // Wait: 2024-01-01 is start date (not counted in stepping), step 1 checks Tue(hol), Wed(hol), Thu(hol), Fri(ok=45296)
+            (
+                "=WORKDAY(DATE(2024,1,1),1,A1:A7)",
+                LiteralValue::Number(45296.0),
+            ),
+            // WORKDAY.INTL with Sat+Sun off over A1:A8 => skips Mon..Sun, lands on Mon 2024-01-08 (45299)
+            (
+                "=WORKDAY.INTL(DATE(2024,1,1),1,\"0000011\",A1:A8)",
+                LiteralValue::Number(45299.0),
+            ),
+            // Error propagation from holiday range (formula error =1/0)
+            (
+                "=WORKDAY(DATE(2024,1,5),1,B1:B2)",
+                LiteralValue::Error(ExcelError::new_div()),
+            ),
+            // Error propagation from stored error in holiday range (#N/A)
+            (
+                "=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),B3:B3)",
+                LiteralValue::Error(ExcelError::new_na()),
+            ),
+            // Error propagation from scalar error holiday cell
+            (
+                "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11,B2)",
+                LiteralValue::Error(ExcelError::new_div()),
+            ),
+            // Error propagation from inline array containing an error
+            (
+                "=WORKDAY.INTL(DATE(2024,1,5),1,1,{45299,#N/A})",
+                LiteralValue::Error(ExcelError::new_na()),
+            ),
+            // Invalid sheet reference in holiday arg
+            (
+                "=WORKDAY(DATE(2024,1,5),1,NoSuchSheet!A1)",
+                LiteralValue::Error(ExcelError::new(ExcelErrorKind::Ref)),
+            ),
+        ];
+
+        for (idx, (formula, _)) in formulas.iter().enumerate() {
+            engine
+                .set_cell_formula("Sheet1", idx as u32 + 1, 5, parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+
+        for (idx, (formula, expected)) in formulas.iter().enumerate() {
+            let actual = engine.get_cell_value("Sheet1", idx as u32 + 1, 5);
+            match (actual, expected) {
+                (Some(LiteralValue::Error(a)), LiteralValue::Error(b)) => {
+                    assert_eq!(a.kind, b.kind, "{formula}");
+                }
+                (Some(a), b) => assert_eq!(&a, b, "{formula}"),
+                (None, b) => panic!("{formula}: expected {b:?}, got None"),
+            }
+        }
+    }
+
+    #[test]
+    fn holiday_date_cells_follow_1904_date_system() {
+        use crate::engine::{Engine, EvalConfig};
+        use formualizer_parse::parser::parse;
+
+        let mut engine = Engine::new(
+            TestWorkbook::new(),
+            EvalConfig::default().with_date_system(DateSystem::Excel1904),
+        );
+
+        let jan3 = NaiveDate::from_ymd_opt(2024, 1, 3).unwrap();
+        let jan8 = NaiveDate::from_ymd_opt(2024, 1, 8).unwrap();
+        let jan9 = NaiveDate::from_ymd_opt(2024, 1, 9).unwrap();
+        let jan9_serial_1904 = date_to_serial_for(DateSystem::Excel1904, &jan9);
+        assert_eq!(jan9_serial_1904, 43838.0);
+
+        // A1: =DATE(2024,1,8) (Mon)
+        // A2: LiteralValue::Date(2024-01-03) (Wed)
+        // A3: LiteralValue::DateTime(2024-01-04 12:00) (Thu)
+        // A4: date text "2024-01-05" (Fri)
+        engine
+            .set_cell_formula("Sheet1", 1, 1, parse("=DATE(2024,1,8)").unwrap())
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 2, 1, LiteralValue::Date(jan3))
+            .unwrap();
+        engine
+            .set_cell_value(
+                "Sheet1",
+                3,
+                1,
+                LiteralValue::DateTime(
+                    NaiveDate::from_ymd_opt(2024, 1, 4)
+                        .unwrap()
+                        .and_hms_opt(12, 0, 0)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        engine
+            .set_cell_value("Sheet1", 4, 1, LiteralValue::Text("2024-01-05".into()))
+            .unwrap();
+        // B1: numeric serial in 1904 system for 2024-01-08 (43837)
+        engine
+            .set_cell_value(
+                "Sheet1",
+                1,
+                2,
+                LiteralValue::Number(date_to_serial_for(DateSystem::Excel1904, &jan8)),
+            )
+            .unwrap();
+
+        let cases = [
+            // Single-cell formula date A1 -> 2024-01-09 (43838 in 1904)
+            ("=WORKDAY(DATE(2024,1,5),1,A1)", jan9_serial_1904),
+            ("=WORKDAY(DATE(2024,1,5),1,A1:A1)", jan9_serial_1904),
+            ("=WORKDAY(DATE(2024,1,5),1,B1)", jan9_serial_1904),
+            (
+                "=WORKDAY(DATE(2024,1,5),1,DATE(2024,1,8))",
+                jan9_serial_1904,
+            ),
+            ("=WORKDAY.INTL(DATE(2024,1,5),2,11,A1)", jan9_serial_1904),
+            ("=WORKDAY.INTL(DATE(2024,1,5),2,11,A1:A1)", jan9_serial_1904),
+            // NETWORKDAYS with LiteralValue::Date A2 (Wed) => 4
+            ("=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),A2)", 4.0),
+            ("=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),A2:A2)", 4.0),
+            // NETWORKDAYS across mixed range A2:A4 (Wed, Thu, Fri) => 2 (Mon, Tue)
+            ("=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),A2:A4)", 2.0),
+            // NETWORKDAYS.INTL across A1:A4 (Mon, Wed, Thu, Fri; Jan 8 is outside Jan 1..7) with Sun-only off => 3 (Mon 1, Tue 2, Sat 6)
+            (
+                "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11,A1:A4)",
+                3.0,
+            ),
+            (
+                "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11,A2)",
+                5.0,
+            ),
+        ];
+
+        for (idx, (formula, _)) in cases.iter().enumerate() {
+            engine
+                .set_cell_formula("Sheet1", idx as u32 + 1, 5, parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+
+        for (idx, (formula, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                engine.get_cell_value("Sheet1", idx as u32 + 1, 5),
+                Some(LiteralValue::Number(*expected)),
+                "{formula}"
+            );
+        }
     }
 }

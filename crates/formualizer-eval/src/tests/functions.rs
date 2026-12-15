@@ -478,7 +478,7 @@ fn interpreter_broadcasts_numeric_binary() {
     let rnode = ASTNode::new(ASTNodeType::Literal(right), None);
     let plus = ASTNode::new(
         ASTNodeType::BinaryOp {
-            op: "+".into(),
+            op: formualizer_parse::BinaryOperator::Add,
             left: Box::new(lnode),
             right: Box::new(rnode),
         },
@@ -512,7 +512,7 @@ fn interpreter_broadcast_scalar_over_array() {
     let rnode = ASTNode::new(ASTNodeType::Literal(right), None);
     let node = ASTNode::new(
         ASTNodeType::BinaryOp {
-            op: "*".into(),
+            op: formualizer_parse::BinaryOperator::Multiply,
             left: Box::new(lnode),
             right: Box::new(rnode),
         },
@@ -535,7 +535,7 @@ fn interpreter_broadcast_scalar_over_array() {
 }
 
 #[test]
-fn interpreter_incompatible_broadcast_is_value_error() {
+fn interpreter_pads_operands_of_different_sizes_with_na() {
     let wb = TestWorkbook::new();
     let ctx = interp(&wb);
 
@@ -550,15 +550,18 @@ fn interpreter_incompatible_broadcast_is_value_error() {
     let rnode = ASTNode::new(ASTNodeType::Literal(r), None);
     let n = ASTNode::new(
         ASTNodeType::BinaryOp {
-            op: "+".into(),
+            op: formualizer_parse::BinaryOperator::Add,
             left: Box::new(lnode),
             right: Box::new(rnode),
         },
         None,
     );
     match ctx.evaluate_ast(&n).unwrap().into_literal() {
-        LiteralValue::Error(e) => assert_eq!(e, "#VALUE!"),
-        v => panic!("expected value error, got {v:?}"),
+        LiteralValue::Array(rows) => assert!(
+            matches!(rows[0].last(), Some(LiteralValue::Error(e)) if e.kind == formualizer_common::ExcelErrorKind::Na),
+            "{rows:?}"
+        ),
+        v => panic!("expected a padded array, got {v:?}"),
     }
 }
 
@@ -971,9 +974,9 @@ fn may_return_reference_syntax_arms() {
     assert!(!arm("=\"text\""), "literal");
 }
 
-/// The LET/LAMBDA exclusion: a local binding shadows any workbook name of the
-/// same spelling and locals resolve only on the value path, so a bound name
-/// must report itself as not reference-capable.
+/// The LET/LAMBDA rule: a local binding shadows any workbook name of the same
+/// spelling. A local bound to a value must report itself as not
+/// reference-capable; one bound to a range reports the range.
 #[test]
 fn may_return_reference_excludes_let_lambda_locals() {
     use crate::interpreter::{LocalBinding, LocalEnv};
@@ -995,5 +998,21 @@ fn may_return_reference_excludes_let_lambda_locals() {
     assert!(
         !bound.may_return_reference(),
         "a LET/LAMBDA local must not be sent down the named-range route"
+    );
+
+    let range =
+        formualizer_parse::parser::ReferenceType::range(None, Some(1), Some(1), Some(3), Some(1));
+    let env = LocalEnv::default().with_binding(
+        "X",
+        LocalBinding::ValueWithReference {
+            value: LiteralValue::Int(7),
+            reference: range,
+        },
+    );
+    let scoped = interpreter.with_local_env(env);
+    let range_bound = ArgumentHandle::new(&ast, &scoped);
+    assert!(
+        range_bound.may_return_reference(),
+        "a local bound to a range is that range"
     );
 }

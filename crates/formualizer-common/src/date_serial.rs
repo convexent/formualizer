@@ -10,6 +10,15 @@ use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, Nai
 use crate::{DateSystem, ExcelError};
 
 const SECONDS_PER_DAY: f64 = 86_400.0;
+const MILLIS_PER_DAY: f64 = 86_400_000.0;
+const MICROS_PER_DAY_U64: u64 = 86_400 * 1_000_000;
+const MICROS_PER_DAY: f64 = 86_400_000_000.0;
+const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+const NANOS_PER_DAY_U64: u64 = 86_400 * 1_000_000_000;
+const NANOS_PER_DAY: f64 = 86_400_000_000_000.0;
+/// `i64::MAX as f64` rounds up to `2^63`; strict `< I64_UPPER_BOUND_F64` guarantees
+/// casting a finite `f64` to `i64` never saturates at the upper bound.
+const I64_UPPER_BOUND_F64: f64 = 9_223_372_036_854_775_808.0;
 const EXCEL_1900_EPOCH: NaiveDate = NaiveDate::from_ymd_opt(1899, 12, 31).unwrap();
 const EXCEL_1904_EPOCH: NaiveDate = NaiveDate::from_ymd_opt(1904, 1, 1).unwrap();
 const EXCEL_MAX_DATE: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
@@ -44,20 +53,131 @@ pub fn date_to_serial_for(system: DateSystem, date: &NaiveDate) -> f64 {
     }
 }
 
-/// Convert a datetime to an Excel serial in the selected date system.
+/// Convert a datetime to an Excel serial in the selected date system,
+/// preserving sub-second precision via [`time_to_fraction`].
 ///
-/// Formualizer's existing temporal representation is second-precision:
-/// subsecond nanoseconds are intentionally not encoded.
+/// For dates on Excel's maximum supported calendar day (`9999-12-31`), if
+/// adding the sub-second fraction rounds up in IEEE-754 `f64` to the next day
+/// (`max_excel_serial_for(system) + 1.0`), the result is clamped to the largest
+/// `f64` strictly below that next-day boundary so the encoded serial stays
+/// within Excel's valid calendar domain.
 pub fn datetime_to_serial_for(system: DateSystem, datetime: &NaiveDateTime) -> f64 {
-    date_to_serial_for(system, &datetime.date()) + time_to_fraction(&datetime.time())
+    let date_serial = date_to_serial_for(system, &datetime.date());
+    let serial = date_serial + time_to_fraction(&datetime.time());
+    let max_serial = max_excel_serial_for(system);
+    let next_day = max_serial + 1.0;
+    if date_serial <= max_serial && serial >= next_day {
+        next_day.next_down()
+    } else {
+        serial
+    }
 }
 
-/// Convert a time to its fractional-day representation.
+/// Convert a time to its fractional-day representation, preserving sub-second
+/// nanoseconds.
 ///
-/// Subsecond nanoseconds are intentionally ignored for compatibility with the
-/// existing Formualizer temporal model.
+/// Whole-second times use exact `seconds / 86_400.0` division for bit-exact
+/// compatibility with existing whole-second serials. Sub-second times encode
+/// total nanoseconds divided by `86_400_000_000_000.0`.
 pub fn time_to_fraction(time: &NaiveTime) -> f64 {
-    time.num_seconds_from_midnight() as f64 / SECONDS_PER_DAY
+    let secs = time.num_seconds_from_midnight();
+    // Clamp leap-second nanoseconds (>= 1e9) so the fraction stays strictly in [0.0, 1.0).
+    let nanos = time.nanosecond().min(999_999_999);
+    if nanos == 0 {
+        secs as f64 / SECONDS_PER_DAY
+    } else {
+        let total_nanos = u64::from(secs) * 1_000_000_000 + u64::from(nanos);
+        total_nanos as f64 / NANOS_PER_DAY
+    }
+}
+
+/// Convert a fractional day in `[0.0, 1.0)` back to a `NaiveTime` with
+/// sub-second nanosecond precision (inverse of [`time_to_fraction`]).
+///
+/// Returns `None` if `fraction` is non-finite or outside `[0.0, 1.0)`.
+pub fn fraction_to_time(fraction: f64) -> Option<NaiveTime> {
+    if !fraction.is_finite() || !(0.0..1.0).contains(&fraction) {
+        return None;
+    }
+    let nanos = (fraction * NANOS_PER_DAY).round() as u64;
+    let nanos = nanos.min(NANOS_PER_DAY_U64 - 1);
+    NaiveTime::from_num_seconds_from_midnight_opt(
+        (nanos / 1_000_000_000) as u32,
+        (nanos % 1_000_000_000) as u32,
+    )
+}
+
+/// Convert a `chrono::Duration` to fractional Excel days, preserving sub-second
+/// nanoseconds/microseconds for both positive and negative durations.
+///
+/// Whole-second durations use exact `seconds / 86_400.0` division for bit-exact
+/// compatibility. Sub-second durations within `i64` nanosecond range (±292 years)
+/// convert via total nanoseconds; larger durations fall back to seconds plus
+/// sub-second fractional seconds.
+pub fn duration_to_days_fraction(duration: &ChronoDuration) -> f64 {
+    let subsec_nanos = duration.subsec_nanos();
+    if subsec_nanos == 0 {
+        duration.num_seconds() as f64 / SECONDS_PER_DAY
+    } else if let Some(total_nanos) = duration.num_nanoseconds() {
+        total_nanos as f64 / NANOS_PER_DAY
+    } else {
+        (duration.num_seconds() as f64 + f64::from(subsec_nanos) / NANOS_PER_SECOND)
+            / SECONDS_PER_DAY
+    }
+}
+
+/// Convert fractional Excel days back to a `chrono::Duration` with sub-second
+/// precision (inverse of [`duration_to_days_fraction`]).
+///
+/// Returns the coarsest precision among whole seconds, milliseconds,
+/// microseconds, and nanoseconds whose re-encoding through
+/// [`duration_to_days_fraction`] reproduces the exact `f64` `days` value. This
+/// prevents ±ULP nanosecond noise on whole-second, millisecond, and microsecond
+/// durations beyond ~30 days, allowing exact round-trips up to 10+ years
+/// (positive and negative). Falls back to nanosecond precision within `i64`
+/// nanoseconds (±292 years), or whole-second precision for larger finite
+/// durations. Returns `None` for non-finite or out-of-range inputs.
+pub fn days_fraction_to_duration(days: f64) -> Option<ChronoDuration> {
+    if !days.is_finite() {
+        return None;
+    }
+
+    let secs = (days * SECONDS_PER_DAY).round();
+    if secs.is_finite()
+        && secs >= i64::MIN as f64
+        && secs < I64_UPPER_BOUND_F64
+        && let Some(candidate) = ChronoDuration::try_seconds(secs as i64)
+        && duration_to_days_fraction(&candidate) == days
+    {
+        return Some(candidate);
+    }
+
+    let millis = (days * MILLIS_PER_DAY).round();
+    if millis.is_finite()
+        && millis >= i64::MIN as f64
+        && millis < I64_UPPER_BOUND_F64
+        && let Some(candidate) = ChronoDuration::try_milliseconds(millis as i64)
+        && duration_to_days_fraction(&candidate) == days
+    {
+        return Some(candidate);
+    }
+
+    let micros = (days * MICROS_PER_DAY).round();
+    if micros.is_finite() && micros >= i64::MIN as f64 && micros < I64_UPPER_BOUND_F64 {
+        let candidate = ChronoDuration::microseconds(micros as i64);
+        if duration_to_days_fraction(&candidate) == days {
+            return Some(candidate);
+        }
+    }
+
+    let nanos = (days * NANOS_PER_DAY).round();
+    if nanos.is_finite() && nanos >= i64::MIN as f64 && nanos < I64_UPPER_BOUND_F64 {
+        Some(ChronoDuration::nanoseconds(nanos as i64))
+    } else if secs.is_finite() && secs >= i64::MIN as f64 && secs < I64_UPPER_BOUND_F64 {
+        ChronoDuration::try_seconds(secs as i64)
+    } else {
+        None
+    }
 }
 
 /// Parse date text using Formualizer's deterministic en-US spreadsheet convention.
@@ -77,7 +197,61 @@ pub fn parse_excel_date_text(input: &str) -> Option<NaiveDate> {
         return Some(date);
     }
 
-    parse_iso_date(text).or_else(|| parse_month_name_date(text))
+    parse_iso_date(text)
+        .or_else(|| parse_month_name_date(text))
+        .or_else(|| parse_day_month_name_date(text))
+}
+
+/// Day, month name and year: `"28 February 2023"`, `"28 Feb 23"`,
+/// `"28-February-2023"`, `"28/Feb/2023"`. The order is unambiguous because the
+/// month is a name, so Excel reads it whatever the locale's date order. Runs of
+/// spaces count as one separator; `-` and `/` separate exactly. The month is a
+/// full name or a prefix of one of at least three letters (`"Sept"`).
+fn parse_day_month_name_date(text: &str) -> Option<NaiveDate> {
+    let parts: Vec<&str> = if text.contains('-') {
+        text.split('-').collect()
+    } else if text.contains('/') {
+        text.split('/').collect()
+    } else {
+        text.split(' ').filter(|part| !part.is_empty()).collect()
+    };
+    let [day, month, year] = parts.as_slice() else {
+        return None;
+    };
+    if day.is_empty() || day.len() > 2 || !day.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if !year.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let month = parse_month_name_prefix(month)?;
+    NaiveDate::from_ymd_opt(parse_excel_year(year)?, month, day.parse().ok()?)
+}
+
+/// A month by its full name or a prefix of it of at least three letters.
+fn parse_month_name_prefix(text: &str) -> Option<u32> {
+    const MONTHS: &[&str] = &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    if text.len() < 3 || !text.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    MONTHS
+        .iter()
+        .position(|month| month.starts_with(&lower))
+        .map(|index| index as u32 + 1)
 }
 
 fn parse_numeric_slash_date(text: &str) -> Option<NaiveDate> {
@@ -257,18 +431,61 @@ fn strip_fractional_seconds(text: &str) -> String {
 /// locale.
 pub fn parse_excel_datetime_text(input: &str) -> Option<NaiveDateTime> {
     let text = input.trim();
-    text.char_indices()
-        .filter(|(_, ch)| *ch == 'T' || ch.is_ascii_whitespace())
-        .find_map(|(index, ch)| {
-            let time_start = index + ch.len_utf8();
-            let date = if ch == 'T' {
-                parse_iso_date(&text[..index])?
-            } else {
-                parse_excel_date_text(&text[..index])?
-            };
-            let time = parse_excel_time_text(&text[time_start..])?;
-            Some(date.and_time(time))
-        })
+    let try_split = |index: usize, ch: char| {
+        let time_start = index + ch.len_utf8();
+        let date = if ch == 'T' {
+            parse_iso_date(&text[..index])?
+        } else {
+            parse_excel_date_text(&text[..index])?
+        };
+        let time = parse_excel_time_text(&text[time_start..])?;
+        Some(date.and_time(time))
+    };
+
+    // Each split costs time linear in the text, so only the splits that can
+    // succeed are tried, in text order, and the result is the first success
+    // as if every `T` and ASCII whitespace position were tried:
+    //
+    // - Splits inside one run of whitespace (as `str::trim` counts it) give
+    //   the same date and time text once trimmed, so only the first ASCII
+    //   whitespace of a run is tried.
+    // - An accepted date has at most two whitespace runs inside it (the
+    //   `"28 Feb 2023"` and `"January 1, 2024"` forms, or ISO with whitespace
+    //   before its month and day), so no split after the third run can
+    //   succeed. `MAX_DATE_WHITESPACE_RUNS` leaves a margin over the two.
+    // - An ISO date contains no `T`, so only the first `T` can succeed.
+    const MAX_DATE_WHITESPACE_RUNS: usize = 4;
+    let mut runs = 0;
+    let mut in_run = false;
+    let mut run_tried = false;
+    let mut t_tried = false;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if !in_run {
+                runs += 1;
+                if runs > MAX_DATE_WHITESPACE_RUNS + 1 {
+                    return None;
+                }
+                in_run = true;
+                run_tried = false;
+            }
+            if ch.is_ascii_whitespace() && !run_tried {
+                run_tried = true;
+                if let Some(datetime) = try_split(index, ch) {
+                    return Some(datetime);
+                }
+            }
+        } else {
+            in_run = false;
+            if ch == 'T' && !t_tried {
+                t_tried = true;
+                if let Some(datetime) = try_split(index, ch) {
+                    return Some(datetime);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parse spreadsheet date, time, or datetime text and return its serial.
@@ -354,10 +571,11 @@ pub fn try_serial_to_date_for(system: DateSystem, serial: f64) -> Result<NaiveDa
 
 /// Convert an Excel serial to a representable `chrono` datetime.
 ///
-/// Fractional days are rounded to the nearest second. A rounded value of
-/// 24:00 carries into the next serial day and is rejected if it exceeds
-/// Excel's maximum date. In the 1900 system, carrying into phantom serial 60
-/// still aliases to representable 1900-02-28.
+/// Fractional days are rounded to the nearest second (matching Excel's
+/// `HOUR`/`MINUTE`/`SECOND` semantics). A rounded value of 24:00 carries into
+/// the next serial day and is rejected if it exceeds Excel's maximum date. In
+/// the 1900 system, carrying into phantom serial 60 still aliases to
+/// representable 1900-02-28.
 pub fn try_serial_to_datetime_for(
     system: DateSystem,
     serial: f64,
@@ -365,6 +583,68 @@ pub fn try_serial_to_datetime_for(
     let (whole_days, time) = normalized_serial_parts(system, serial)?;
     let date = date_for_whole_serial(system, whole_days)?;
     Ok(NaiveDateTime::new(date, time))
+}
+
+fn datetime_from_serial_micros(
+    system: DateSystem,
+    mut whole_days: i64,
+    mut total_micros: u64,
+) -> Result<NaiveDateTime, ExcelError> {
+    if total_micros >= MICROS_PER_DAY_U64 {
+        whole_days = whole_days.checked_add(1).ok_or_else(ExcelError::new_num)?;
+        if whole_days as f64 > max_excel_serial_for(system) {
+            return Err(ExcelError::new_num());
+        }
+        total_micros = 0;
+    }
+
+    let secs = (total_micros / 1_000_000) as u32;
+    let nanos = ((total_micros % 1_000_000) * 1_000) as u32;
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
+        .ok_or_else(ExcelError::new_num)?;
+    let date = date_for_whole_serial(system, whole_days)?;
+    Ok(NaiveDateTime::new(date, time))
+}
+
+/// Convert an Excel serial to a representable `chrono` datetime, preserving
+/// sub-second precision up to microseconds.
+///
+/// Decodes at microsecond resolution and returns the coarsest precision among
+/// whole seconds, milliseconds, and microseconds whose re-encoding through
+/// [`datetime_to_serial_for`] reproduces the exact `f64` serial. Sub-second
+/// microsecond precision is exact before ~2079-06-06 (serial 65,536 in the 1900
+/// system, where IEEE-754 `f64` fractional-day spacing crosses 1 µs), while
+/// whole-second and millisecond datetimes round-trip exactly across all eras
+/// through year 9999. A rounded value of 24:00:00.000000 carries into the next
+/// serial day and is rejected if it exceeds Excel's maximum date.
+pub fn try_serial_to_datetime_subsec_for(
+    system: DateSystem,
+    serial: f64,
+) -> Result<NaiveDateTime, ExcelError> {
+    validate_excel_serial(system, serial)?;
+
+    let mut whole_days = serial.trunc() as i64;
+    let mut total_micros = (serial.fract() * MICROS_PER_DAY).round() as u64;
+    if total_micros >= MICROS_PER_DAY_U64 {
+        whole_days = whole_days.checked_add(1).ok_or_else(ExcelError::new_num)?;
+        if whole_days as f64 > max_excel_serial_for(system) {
+            return Err(ExcelError::new_num());
+        }
+        total_micros = 0;
+    }
+
+    if !total_micros.is_multiple_of(1_000_000) {
+        for unit_micros in [1_000_000_u64, 1_000_u64] {
+            let rounded_micros = ((total_micros + unit_micros / 2) / unit_micros) * unit_micros;
+            if let Ok(candidate) = datetime_from_serial_micros(system, whole_days, rounded_micros)
+                && datetime_to_serial_for(system, &candidate) == serial
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    datetime_from_serial_micros(system, whole_days, total_micros)
 }
 
 /// Return the date fields Excel displays for a serial.
@@ -609,9 +889,158 @@ mod tests {
     }
 
     #[test]
-    fn time_fraction_is_second_precision() {
-        let time = NaiveTime::from_hms_nano_opt(12, 0, 0, 999_999_999).unwrap();
-        assert_eq!(time_to_fraction(&time), 0.5);
+    fn time_fraction_preserves_subsecond_precision() {
+        let half_sec = NaiveTime::from_hms_milli_opt(12, 0, 0, 500).unwrap();
+        let frac = time_to_fraction(&half_sec);
+        assert!(frac > 0.5);
+        assert_eq!(fraction_to_time(frac), Some(half_sec));
+
+        let exact_ns = NaiveTime::from_hms_nano_opt(12, 0, 0, 123_456_789).unwrap();
+        assert_eq!(
+            fraction_to_time(time_to_fraction(&exact_ns)),
+            Some(exact_ns)
+        );
+
+        // Whole seconds remain bit-exact.
+        let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap();
+        assert_eq!(time_to_fraction(&noon), 0.5);
+
+        // Near-end-of-day sub-second stays strictly < 1.0.
+        let late = NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap();
+        let late_frac = time_to_fraction(&late);
+        assert!(late_frac < 1.0);
+        assert_eq!(fraction_to_time(late_frac), Some(late));
+    }
+
+    #[test]
+    fn datetime_and_duration_subsecond_roundtrip() {
+        for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+            let dt = date(2024, 1, 1).and_hms_milli_opt(12, 0, 0, 500).unwrap();
+            let serial = datetime_to_serial_for(system, &dt);
+            assert_eq!(
+                try_serial_to_datetime_subsec_for(system, serial).unwrap(),
+                dt
+            );
+
+            let dt_us = date(2024, 1, 1)
+                .and_hms_micro_opt(12, 0, 0, 123_456)
+                .unwrap();
+            let serial_us = datetime_to_serial_for(system, &dt_us);
+            assert_eq!(
+                try_serial_to_datetime_subsec_for(system, serial_us).unwrap(),
+                dt_us
+            );
+        }
+
+        // Duration 0.123456789 days round-trips identically to nanosecond precision.
+        let expected_dur = days_fraction_to_duration(0.123456789).unwrap();
+        assert_eq!(
+            expected_dur,
+            ChronoDuration::nanoseconds(10_666_666_569_600)
+        );
+        let rt_days = duration_to_days_fraction(&expected_dur);
+        assert_eq!(days_fraction_to_duration(rt_days), Some(expected_dur));
+
+        // Negative sub-second duration round-trips cleanly.
+        let neg = ChronoDuration::milliseconds(-1_250);
+        assert_eq!(
+            days_fraction_to_duration(duration_to_days_fraction(&neg)),
+            Some(neg)
+        );
+    }
+
+    #[test]
+    fn far_future_whole_second_and_millisecond_datetimes_roundtrip_exactly() {
+        let cases = [
+            // Whole-second timestamps across post-2079 eras (including review repros)
+            date(2080, 1, 1).and_hms_opt(0, 0, 1).unwrap(),
+            date(2080, 6, 15).and_hms_opt(13, 45, 59).unwrap(),
+            date(2091, 11, 15).and_hms_opt(8, 29, 37).unwrap(),
+            date(2164, 7, 17).and_hms_opt(18, 41, 57).unwrap(),
+            date(2200, 3, 21).and_hms_opt(7, 11, 19).unwrap(),
+            date(5000, 8, 9).and_hms_opt(22, 33, 44).unwrap(),
+            date(9999, 12, 31).and_hms_opt(23, 59, 59).unwrap(),
+            // Millisecond timestamps across post-2079 eras through year 9999
+            date(2080, 1, 1).and_hms_milli_opt(12, 34, 56, 789).unwrap(),
+            date(2091, 11, 15)
+                .and_hms_milli_opt(8, 29, 37, 250)
+                .unwrap(),
+            date(2200, 3, 21).and_hms_milli_opt(7, 11, 19, 1).unwrap(),
+            date(5000, 8, 9).and_hms_milli_opt(22, 33, 44, 555).unwrap(),
+            date(9999, 12, 31)
+                .and_hms_milli_opt(23, 59, 59, 999)
+                .unwrap(),
+        ];
+
+        for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+            for dt in cases {
+                let serial = datetime_to_serial_for(system, &dt);
+                assert_eq!(
+                    try_serial_to_datetime_subsec_for(system, serial).unwrap(),
+                    dt,
+                    "system={system:?} dt={dt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn datetime_max_clamps_within_excel_calendar_domain() {
+        let dt_max = date(9999, 12, 31)
+            .and_hms_micro_opt(23, 59, 59, 999_999)
+            .unwrap();
+
+        for system in [DateSystem::Excel1900, DateSystem::Excel1904] {
+            let max_serial = max_excel_serial_for(system);
+            let serial = datetime_to_serial_for(system, &dt_max);
+            assert!(
+                serial < max_serial + 1.0,
+                "system={system:?} serial={serial} exceeded max day"
+            );
+            assert_eq!(serial.trunc(), max_serial, "system={system:?}");
+
+            let decoded = try_serial_to_datetime_subsec_for(system, serial).unwrap();
+            assert_eq!(decoded.date(), EXCEL_MAX_DATE, "system={system:?}");
+
+            let parts = try_serial_to_display_date_parts_for(system, serial).unwrap();
+            assert_eq!(
+                parts,
+                ExcelDateParts {
+                    year: 9999,
+                    month: 12,
+                    day: 31,
+                },
+                "system={system:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_durations_roundtrip_without_nanosecond_noise() {
+        let day_counts = [30_i64, 64, 104, 3_650, 8_192];
+        let sub_offsets = [
+            ChronoDuration::seconds(1),
+            ChronoDuration::seconds(3_723),
+            ChronoDuration::milliseconds(1_250),
+            ChronoDuration::milliseconds(500),
+            ChronoDuration::microseconds(123_456),
+            ChronoDuration::microseconds(1),
+        ];
+
+        for &days in &day_counts {
+            for offset in &sub_offsets {
+                let pos = ChronoDuration::days(days) + *offset;
+                let neg = -pos;
+                for dur in [pos, neg] {
+                    let frac = duration_to_days_fraction(&dur);
+                    assert_eq!(
+                        days_fraction_to_duration(frac),
+                        Some(dur),
+                        "days={days} offset={offset:?} dur={dur:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -722,6 +1151,81 @@ mod tests {
     }
 
     #[test]
+    fn day_month_name_year_parses_in_any_locale_order() {
+        // Measured in Excel 16: each reads as the date, in arithmetic, YEAR,
+        // VALUE and TEXT alike.
+        for text in [
+            "28 February 2023",
+            "28 Feb 2023",
+            "28 february 2023",
+            "28  February 2023",
+            "28 Feb 23",
+            "28 Febr 2023",
+            "28-February-2023",
+            "28/Feb/2023",
+        ] {
+            assert_eq!(
+                parse_excel_date_text(text),
+                Some(date(2023, 2, 28)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_excel_date_text("01 January 2010"),
+            Some(date(2010, 1, 1))
+        );
+        assert_eq!(
+            parse_excel_date_text("28 Sept 2023"),
+            Some(date(2023, 9, 28))
+        );
+        assert_eq!(
+            parse_excel_datetime_text_to_serial_for(
+                DateSystem::Excel1900,
+                "28 February 2023 10:30"
+            ),
+            Some(44985.4375)
+        );
+    }
+
+    #[test]
+    fn a_named_month_fixes_the_order_where_numbers_would_not() {
+        // Day and month both 12 or under: numerically ambiguous, so the
+        // numeric form follows the parser's fixed month/day/year order, while
+        // a named month reads the same under either locale order.
+        assert_eq!(parse_excel_date_text("05/03/2023"), Some(date(2023, 5, 3)));
+        assert_eq!(
+            parse_excel_date_text("05 March 2023"),
+            Some(date(2023, 3, 5))
+        );
+        assert_eq!(parse_excel_date_text("05 Mar 23"), Some(date(2023, 3, 5)));
+        assert_eq!(
+            parse_excel_date_text("March 05, 2023"),
+            Some(date(2023, 3, 5))
+        );
+        // A day above 12 written first is not a month/day/year date.
+        assert_eq!(parse_excel_date_text("28/02/2023"), None);
+        assert_eq!(
+            parse_excel_date_text("28 February 2023"),
+            parse_excel_date_text("02/28/2023")
+        );
+    }
+
+    #[test]
+    fn day_month_name_year_rejects_what_excel_rejects() {
+        for text in [
+            "31 February 2023",
+            "28 February, 2023",
+            "Monday 28 February 2023",
+            "28.February.2023",
+            "2023 February 28",
+            "28 Fe 2023",
+            "28 Febx 2023",
+        ] {
+            assert_eq!(parse_excel_date_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn month_year_only_requires_a_four_digit_year() {
         // A one- or two-digit trailing token is a day, not a year: the
         // month-year form is held to an unambiguous four-digit year so that
@@ -742,5 +1246,171 @@ mod tests {
             parse_excel_time_text("12:00:00.5"),
             Some(NaiveTime::from_hms_opt(12, 0, 0).unwrap())
         );
+    }
+
+    #[test]
+    fn datetime_text_with_many_spaces_is_rejected_in_linear_time() {
+        // Each split used to parse the whole text before it, so these took
+        // time quadratic in their length (1.2 s for 32,766 characters in a
+        // release build).
+        for text in [
+            "1 ".repeat(16_383),
+            "1\u{a0} ".repeat(10_922),
+            format!("2024-01-01{}", " x".repeat(16_000)),
+            format!("1/1/2024 {}12:00", "1 ".repeat(16_000)),
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(parse_excel_datetime_text(&text), None);
+            assert_eq!(
+                parse_excel_datetime_text_to_serial_for(DateSystem::Excel1900, &text),
+                None
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{} characters took {elapsed:?}",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn datetime_text_accepts_whitespace_runs_around_the_split() {
+        for (input, expected) in [
+            ("1/1/2024     12:00", datetime(2024, 1, 1, 12, 0)),
+            ("1/1/2024 \u{a0} \t 12:00", datetime(2024, 1, 1, 12, 0)),
+            ("1/1/2024\u{a0} 12:00", datetime(2024, 1, 1, 12, 0)),
+            ("28   Feb   2023   12:00", datetime(2023, 2, 28, 12, 0)),
+            ("January  1,  2024  12:00", datetime(2024, 1, 1, 12, 0)),
+            ("2024- 1- 5 12:00", datetime(2024, 1, 5, 12, 0)),
+            ("2024-01-05T 12 : 30", datetime(2024, 1, 5, 12, 30)),
+            ("OCTOBER 5, 2024 12:00", datetime(2024, 10, 5, 12, 0)),
+        ] {
+            assert_eq!(
+                parse_excel_datetime_text(input),
+                Some(expected),
+                "{input:?}"
+            );
+        }
+        // A split must be ASCII whitespace or `T`.
+        assert_eq!(parse_excel_datetime_text("1/1/2024\u{a0}12:00"), None);
+    }
+
+    /// `parse_excel_datetime_text` before the split positions were bounded:
+    /// it tries every `T` and ASCII whitespace position.
+    fn parse_excel_datetime_text_reference(input: &str) -> Option<NaiveDateTime> {
+        let text = input.trim();
+        text.char_indices()
+            .filter(|(_, ch)| *ch == 'T' || ch.is_ascii_whitespace())
+            .find_map(|(index, ch)| {
+                let time_start = index + ch.len_utf8();
+                let date = if ch == 'T' {
+                    parse_iso_date(&text[..index])?
+                } else {
+                    parse_excel_date_text(&text[..index])?
+                };
+                let time = parse_excel_time_text(&text[time_start..])?;
+                Some(date.and_time(time))
+            })
+    }
+
+    #[test]
+    fn datetime_text_parse_matches_the_unbounded_reference() {
+        const DATES: &[&str] = &[
+            "1/1/2024",
+            "12/31/99",
+            "2/29/2024",
+            "2/30/2024",
+            "2024-01-05",
+            "2024-1-5",
+            "2024- 1- 5",
+            "0024-01-01",
+            "January 1, 2024",
+            "Jan 1, 30",
+            "JAN  1,  2024",
+            "1-Jan-29",
+            "28 Feb 2023",
+            "28   February   23",
+            "28-Sept-2023",
+            "28/Oct/2023",
+            "Jan 2024",
+            "October 2024",
+            "Jan 3",
+        ];
+        const TIMES: &[&str] = &[
+            "12:00",
+            "12:30:45",
+            "12:30:45.5",
+            "1:05 PM",
+            "1:05:07 am",
+            "24:00",
+            "24:00:00",
+            "12 : 30",
+            "25:00",
+            "12:00.5",
+        ];
+        const PIECES: &[&str] = &[
+            "1", "12", "2024", "03", "0", "99", "Jan", "JANUARY", "Oct", "sept", "PM", "am", "/",
+            "-", ",", ":", ".", "$", "%", "e", "+", " ", "  ", "\t", "\n", "\u{a0}", "\u{2003}",
+            "T", "t", "x",
+        ];
+        const GAPS: &[&str] = &[
+            " ",
+            "  ",
+            "\t",
+            "\u{a0} ",
+            " \u{a0}",
+            "\u{a0}",
+            "T",
+            "t",
+            " T ",
+            "\u{2003} ",
+            "",
+        ];
+
+        // xorshift64*, so the inputs are the same on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % bound
+        };
+
+        let mut accepted = 0;
+        for case in 0..60_000 {
+            let mut text = String::new();
+            if next(4) == 0 {
+                text.push_str(GAPS[next(GAPS.len())]);
+            }
+            if case % 2 == 0 {
+                // Date, gap and time, with pieces mixed in.
+                text.push_str(DATES[next(DATES.len())]);
+                for _ in 0..next(3) {
+                    text.push_str(GAPS[next(GAPS.len())]);
+                    if next(3) == 0 {
+                        text.push_str(PIECES[next(PIECES.len())]);
+                    }
+                }
+                text.push_str(GAPS[next(GAPS.len())]);
+                text.push_str(TIMES[next(TIMES.len())]);
+            } else {
+                for _ in 0..1 + next(14) {
+                    text.push_str(PIECES[next(PIECES.len())]);
+                }
+            }
+            if next(4) == 0 {
+                text.push_str(GAPS[next(GAPS.len())]);
+            }
+            if next(5) == 0 {
+                text = text.to_ascii_uppercase();
+            }
+
+            let expected = parse_excel_datetime_text_reference(&text);
+            accepted += usize::from(expected.is_some());
+            assert_eq!(parse_excel_datetime_text(&text), expected, "{text:?}");
+        }
+        // Enough inputs parse that the comparison covers accepted text too.
+        assert!(accepted > 5_000, "only {accepted} inputs parsed");
     }
 }

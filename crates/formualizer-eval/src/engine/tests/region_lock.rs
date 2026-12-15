@@ -57,7 +57,6 @@ mod region_lock_tests {
         let anchor_vertex = engine
             .graph
             .get_vertex_id_for_address(&engine.graph.make_cell_ref("Sheet1", 1, 1))
-            .copied()
             .expect("anchor vertex");
         let anchor_cell = engine.graph.make_cell_ref("Sheet1", 1, 1);
         let mut shim = ShimSpillManager::default();
@@ -90,7 +89,6 @@ mod region_lock_tests {
             anchor_vertex,
             &targets,
             values,
-            None,
             |g, cell| unsafe {
                 let sheet_name = g.sheet_name(cell.sheet_id);
                 let asheet = (*store_ptr).sheet(sheet_name)?;

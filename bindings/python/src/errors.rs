@@ -8,11 +8,17 @@ use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 // Create custom exception types
+pyo3::create_exception!(formualizer, CalculationDeferred, PyException);
 pyo3::create_exception!(formualizer, TokenizerError, PyException);
 pyo3::create_exception!(formualizer, ParserError, PyException);
 pyo3::create_exception!(formualizer, FormualizerHostError, PyException);
 // Raised when evaluating a cell returns an Excel error value
 pyo3::create_exception!(formualizer, ExcelEvaluationError, PyException);
+pyo3::create_exception!(formualizer, RecalcJobError, PyException);
+pyo3::create_exception!(formualizer, NoActiveJobError, RecalcJobError);
+pyo3::create_exception!(formualizer, RecalcAlreadyPendingError, RecalcJobError);
+pyo3::create_exception!(formualizer, EnginePoisonedError, RecalcJobError);
+pyo3::create_exception!(formualizer, RecalcJobActiveError, ExcelEvaluationError);
 pyo3::create_exception!(formualizer, InspectionError, PyException);
 pyo3::create_exception!(formualizer, SheetNotFoundError, InspectionError);
 pyo3::create_exception!(formualizer, InvalidInspectionAddressError, InspectionError);
@@ -45,7 +51,7 @@ fn error_context_to_py(py: Python<'_>, context: &ErrorContext) -> PyObject {
     dict.into_any().unbind()
 }
 
-fn error_extra_to_py(py: Python<'_>, extra: &ExcelErrorExtra) -> Option<PyObject> {
+pub(crate) fn error_extra_to_py(py: Python<'_>, extra: &ExcelErrorExtra) -> Option<PyObject> {
     let dict = PyDict::new(py);
     match extra {
         ExcelErrorExtra::None => return None,
@@ -65,6 +71,17 @@ fn error_extra_to_py(py: Python<'_>, extra: &ExcelErrorExtra) -> Option<PyObject
         ExcelErrorExtra::PreparationStale { reason } => {
             let _ = dict.set_item("preparation_stale_reason", reason.as_str());
         }
+        ExcelErrorExtra::FunctionPanicked { function, message } => {
+            let _ = dict.set_item("kind", "FunctionPanicked");
+            let _ = dict.set_item("function", function);
+            let _ = dict.set_item("message", message);
+        }
+        ExcelErrorExtra::RecalcJobActive => {
+            let _ = dict.set_item("kind", "RecalcJobActive");
+        }
+        ExcelErrorExtra::EnginePoisoned => {
+            let _ = dict.set_item("kind", "EnginePoisoned");
+        }
         ExcelErrorExtra::PlanStale { reason } => {
             let _ = dict.set_item("plan_stale_reason", reason.as_str());
         }
@@ -76,21 +93,24 @@ fn error_extra_to_py(py: Python<'_>, extra: &ExcelErrorExtra) -> Option<PyObject
 /// Map a canonical engine error to the Python evaluation exception without
 /// flattening its structured Excel-domain fields.
 pub(crate) fn excel_error_to_pyerr(error: RustExcelError) -> PyErr {
-    let pyerr = ExcelEvaluationError::new_err(error.to_string());
+    let pyerr = match error.extra() {
+        ExcelErrorExtra::RecalcJobActive => RecalcJobActiveError::new_err(error.to_string()),
+        ExcelErrorExtra::EnginePoisoned => EnginePoisonedError::new_err(error.to_string()),
+        _ => ExcelEvaluationError::new_err(error.to_string()),
+    };
     Python::attach(|py| {
         let value = pyerr.value(py);
         let kind = format!("{:?}", error.kind);
         let _ = value.setattr("kind", &kind);
         let _ = value.setattr("excel_kind", kind);
-        let _ = value.setattr("message", error.message.clone());
-        let _ = value.setattr("excel_message", error.message.clone());
+        let _ = value.setattr("message", error.message().map(str::to_owned));
+        let _ = value.setattr("excel_message", error.message().map(str::to_owned));
 
         let context = error
-            .context
-            .as_ref()
+            .context()
             .map(|context| error_context_to_py(py, context));
         let _ = value.setattr("context", context);
-        if let Some(context) = &error.context {
+        if let Some(context) = error.context() {
             let _ = value.setattr("row", context.row);
             let _ = value.setattr("col", context.col);
             let _ = value.setattr("origin_row", context.origin_row);
@@ -98,18 +118,18 @@ pub(crate) fn excel_error_to_pyerr(error: RustExcelError) -> PyErr {
             let _ = value.setattr("origin_sheet", &context.origin_sheet);
         }
 
-        let extra = error_extra_to_py(py, &error.extra);
+        let extra = error_extra_to_py(py, error.extra());
         let _ = value.setattr("extra", extra.as_ref().map(|extra| extra.bind(py)));
-        if let ExcelErrorExtra::Resource { detail } = &error.extra {
+        if let ExcelErrorExtra::Resource { detail } = error.extra() {
             let _ = value.setattr("resource_reason", detail.reason.as_str());
             let _ = value.setattr("limit", detail.limit);
             let _ = value.setattr("observed", detail.observed);
             let _ = value.setattr("request_id", detail.request_id);
         }
-        if let ExcelErrorExtra::PreparationStale { reason } = &error.extra {
+        if let ExcelErrorExtra::PreparationStale { reason } = error.extra() {
             let _ = value.setattr("preparation_stale_reason", reason.as_str());
         }
-        if let ExcelErrorExtra::PlanStale { reason } = &error.extra {
+        if let ExcelErrorExtra::PlanStale { reason } = error.extra() {
             let _ = value.setattr("plan_stale_reason", reason.as_str());
         }
     });
@@ -119,7 +139,160 @@ pub(crate) fn excel_error_to_pyerr(error: RustExcelError) -> PyErr {
 pub(crate) fn workbook_error_to_pyerr(error: formualizer::workbook::IoError) -> PyErr {
     match error {
         formualizer::workbook::IoError::Engine(error) => excel_error_to_pyerr(error),
+        formualizer::workbook::IoError::CalculationDeferred { reason, context } => {
+            let error =
+                CalculationDeferred::new_err(format!("Calculation deferred: {reason} ({context})"));
+            Python::attach(|py| {
+                let value = error.value(py);
+                let _ = value.setattr("kind", "CalculationDeferred");
+                let _ = value.setattr("reason", format!("{reason:?}"));
+                let _ = value.setattr("context", context);
+            });
+            error
+        }
+        formualizer::workbook::IoError::InvalidOptions { field, message } => {
+            pyo3::exceptions::PyValueError::new_err(format!("{field}: {message}"))
+        }
         other => PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(other.to_string()),
+    }
+}
+
+/// Preserve the source-recalc OSError contract for package/output failures,
+/// while retaining structured engine errors and typed calculation deferral.
+pub(crate) fn recalculate_error_to_pyerr(error: formualizer::workbook::IoError) -> PyErr {
+    use formualizer::workbook::IoError;
+    match error {
+        IoError::Engine(_)
+        | IoError::CalculationDeferred { .. }
+        | IoError::InvalidOptions { .. } => workbook_error_to_pyerr(error),
+        other => pyo3::exceptions::PyIOError::new_err(format!("recalculate XLSX failed: {other}")),
+    }
+}
+
+/// Errors of a source-preserving workbook's own methods. A state error (no
+/// source attached, no completed full pass, a released source) is a
+/// `RuntimeError` carrying the reason alone. With `io_action` set (opening
+/// and saving) a refused package or a failed write is an `OSError`, as from
+/// the one-shot recalculation; without it (cell edits) a refusal is the
+/// `RuntimeError` `Workbook.set_value` raises for the same cell.
+pub(crate) fn preserving_error_to_pyerr(
+    io_action: Option<&str>,
+    error: formualizer::workbook::IoError,
+) -> PyErr {
+    use formualizer::workbook::IoError;
+    let (action, error) = match (io_action, error) {
+        (_, IoError::Backend { backend, message }) if backend == "xlsx-preserving" => {
+            return pyo3::exceptions::PyRuntimeError::new_err(message);
+        }
+        (Some(action), error) => (action, error),
+        (None, error) => return workbook_error_to_pyerr(error),
+    };
+    match error {
+        IoError::Engine(_)
+        | IoError::CalculationDeferred { .. }
+        | IoError::InvalidOptions { .. } => workbook_error_to_pyerr(error),
+        // The workbook lock and the re-entrancy guard report through
+        // `Backend` too; they stay the `RuntimeError` every method raises.
+        IoError::Backend { ref backend, .. } if matches!(backend.as_str(), "lock" | "workbook") => {
+            workbook_error_to_pyerr(error)
+        }
+        // The OS error keeps its errno and its Python subclass.
+        IoError::Io(error) => error.into(),
+        other => pyo3::exceptions::PyIOError::new_err(format!("{action} failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod source_error_transport_tests {
+    use super::*;
+    use formualizer::workbook::{CalculationDeferredReason, IoError};
+
+    #[test]
+    fn source_deferral_cancel_resource_and_output_remain_distinct() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = recalculate_error_to_pyerr(IoError::CalculationDeferred {
+                reason: CalculationDeferredReason::KnownCoverageIncomplete,
+                context: "S!A1".into(),
+            });
+            assert!(error.is_instance_of::<CalculationDeferred>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("reason")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "KnownCoverageIncomplete"
+            );
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("context")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "S!A1"
+            );
+            let cancelled = recalculate_error_to_pyerr(IoError::Engine(RustExcelError::new(
+                ExcelErrorKind::Cancelled,
+            )));
+            assert!(cancelled.is_instance_of::<ExcelEvaluationError>(py));
+            assert_eq!(
+                cancelled
+                    .value(py)
+                    .getattr("kind")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "Cancelled"
+            );
+            use formualizer::common::error::{ResourceExhaustionDetail, ResourceExhaustionReason};
+            for reason in [
+                ResourceExhaustionReason::OperationEvidenceRoots,
+                ResourceExhaustionReason::OperationEvidenceTextBytes,
+                ResourceExhaustionReason::WorkUnits,
+                ResourceExhaustionReason::DependencyClosureOutputItems,
+                ResourceExhaustionReason::ScratchMemory,
+            ] {
+                let mut resource = RustExcelError::new(ExcelErrorKind::Calc);
+                resource.set_extra(ExcelErrorExtra::Resource {
+                    detail: Box::new(ResourceExhaustionDetail {
+                        reason,
+                        limit: 0,
+                        observed: u64::MAX,
+                        request_id: Some(17),
+                    }),
+                });
+                let resource = recalculate_error_to_pyerr(IoError::Engine(resource));
+                assert!(resource.is_instance_of::<ExcelEvaluationError>(py));
+                let value = resource.value(py);
+                assert_eq!(
+                    value
+                        .getattr("resource_reason")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    reason.as_str()
+                );
+                assert_eq!(
+                    value.getattr("observed").unwrap().extract::<u64>().unwrap(),
+                    u64::MAX
+                );
+                assert_eq!(
+                    value
+                        .getattr("request_id")
+                        .unwrap()
+                        .extract::<u64>()
+                        .unwrap(),
+                    17
+                );
+            }
+            let output =
+                recalculate_error_to_pyerr(IoError::Io(std::io::Error::other("output failed")));
+            assert!(output.is_instance_of::<pyo3::exceptions::PyIOError>(py));
+            assert!(!output.is_instance_of::<CalculationDeferred>(py));
+        });
     }
 }
 
@@ -291,14 +464,10 @@ impl PyExcelError {
             ExcelErrorExtra::None
         };
 
-        Ok(PyExcelError {
-            inner: RustExcelError {
-                kind: error_kind,
-                message,
-                context,
-                extra,
-            },
-        })
+        let mut inner = RustExcelError::new(error_kind).with_extra(extra);
+        inner.set_message(message);
+        inner.set_context(context);
+        Ok(PyExcelError { inner })
     }
 
     /// Get the error kind
@@ -310,25 +479,25 @@ impl PyExcelError {
     /// Get the error message
     #[getter]
     pub fn message(&self) -> Option<String> {
-        self.inner.message.clone()
+        self.inner.message().map(str::to_owned)
     }
 
     /// Get error row (if set)
     #[getter]
     pub fn row(&self) -> Option<u32> {
-        self.inner.context.as_ref().and_then(|c| c.row)
+        self.inner.context().and_then(|c| c.row)
     }
 
     /// Get error column (if set)
     #[getter]
     pub fn col(&self) -> Option<u32> {
-        self.inner.context.as_ref().and_then(|c| c.col)
+        self.inner.context().and_then(|c| c.col)
     }
 
     /// Get extra error data
     #[getter]
     pub fn extra(&self, py: Python) -> Option<PyObject> {
-        error_extra_to_py(py, &self.inner.extra)
+        error_extra_to_py(py, self.inner.extra())
     }
 
     /// Check if this is a #DIV/0! error
@@ -410,7 +579,7 @@ impl PyExcelError {
     }
 
     fn __repr__(&self) -> String {
-        if let Some(msg) = &self.inner.message {
+        if let Some(msg) = self.inner.message() {
             format!("ExcelError({:?}, {:?})", self.inner.kind, msg)
         } else {
             format!("ExcelError({:?})", self.inner.kind)
@@ -443,7 +612,42 @@ impl From<RustExcelError> for PyExcelError {
     }
 }
 
+pub(crate) fn recalc_error_to_pyerr(error: formualizer::eval::engine::RecalcJobError) -> PyErr {
+    use formualizer::eval::engine::RecalcJobError as E;
+    match error {
+        E::NoActiveJob => NoActiveJobError::new_err(error.to_string()),
+        E::AlreadyPending { explicit } => {
+            let exc = RecalcAlreadyPendingError::new_err(error.to_string());
+            Python::attach(|py| {
+                let _ = exc.value(py).setattr("explicit", explicit);
+            });
+            exc
+        }
+        E::Poisoned => EnginePoisonedError::new_err(error.to_string()),
+        E::Evaluation(e) => excel_error_to_pyerr(e),
+        _ => RecalcJobError::new_err(error.to_string()),
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("RecalcJobError", m.py().get_type::<RecalcJobError>())?;
+    m.add("NoActiveJobError", m.py().get_type::<NoActiveJobError>())?;
+    m.add(
+        "RecalcAlreadyPendingError",
+        m.py().get_type::<RecalcAlreadyPendingError>(),
+    )?;
+    m.add(
+        "EnginePoisonedError",
+        m.py().get_type::<EnginePoisonedError>(),
+    )?;
+    m.add(
+        "RecalcJobActiveError",
+        m.py().get_type::<RecalcJobActiveError>(),
+    )?;
+    m.add(
+        "CalculationDeferred",
+        m.py().get_type::<CalculationDeferred>(),
+    )?;
     m.add("TokenizerError", m.py().get_type::<TokenizerError>())?;
     m.add("ParserError", m.py().get_type::<ParserError>())?;
     m.add(

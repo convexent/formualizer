@@ -88,13 +88,56 @@ pub struct PySheetPortSession {
 #[cfg_attr(not(target_os = "emscripten"), gen_stub_pymethods)]
 #[pymethods]
 impl PySheetPortSession {
+    #[new]
+    pub fn new(
+        py: Python<'_>,
+        workbook: PyWorkbook,
+        manifest: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let value = if manifest.hasattr("to_dict")? {
+            manifest.call_method0("to_dict")?
+        } else {
+            py.import("builtins")?.getattr("dict")?.call1((manifest,))?
+        };
+        let json = py
+            .import("json")?
+            .call_method1("dumps", (value,))?
+            .extract::<String>()?;
+        let manifest = serde_json::from_str(&json)
+            .map_err(|err| SheetPortManifestError::new_err(format!("{err}")))?;
+        Self::from_components(py, workbook, manifest)
+    }
+
+    #[staticmethod]
+    pub fn manifest_to_yaml(py: Python<'_>, manifest: &Bound<'_, PyAny>) -> PyResult<String> {
+        let json = py
+            .import("json")?
+            .call_method1("dumps", (manifest,))?
+            .extract::<String>()?;
+        let manifest: Manifest = serde_json::from_str(&json)
+            .map_err(|err| SheetPortManifestError::new_err(format!("{err}")))?;
+        manifest
+            .to_yaml()
+            .map_err(|err| SheetPortManifestError::new_err(format!("{err}")))
+    }
+
+    #[staticmethod]
+    pub fn manifest_from_yaml(py: Python<'_>, yaml: &str) -> PyResult<PyObject> {
+        let manifest = Manifest::from_yaml_str(yaml)
+            .map_err(|err| SheetPortManifestError::new_err(format!("{err}")))?;
+        let value = serde_json::to_value(manifest)
+            .map_err(|err| SheetPortManifestError::new_err(format!("{err}")))?;
+        json_to_py(py, &value)
+    }
+
     #[classmethod]
-    #[pyo3(signature = (manifest_path, workbook_path, backend=None))]
+    #[pyo3(signature = (manifest_path, workbook_path, backend=None, *, load_limits=None))]
     pub fn from_manifest_path(
         _cls: &Bound<'_, pyo3::types::PyType>,
         manifest_path: &str,
         workbook_path: &str,
         backend: Option<&str>,
+        load_limits: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let py = _cls.py();
         let manifest_path_ref = Path::new(manifest_path);
@@ -114,6 +157,8 @@ impl PySheetPortSession {
             None,
             None,
             None,
+            None,
+            load_limits,
         )?;
         Self::from_components(py, workbook, manifest)
     }
@@ -289,21 +334,39 @@ impl PySheetPortSession {
     }
 }
 
+/// `±HH:MM` (hours 00-23, minutes 00-59) as seconds east of UTC.
+pub(crate) fn parse_offset_text(text: &str) -> Option<i32> {
+    let b = text.as_bytes();
+    if b.len() != 6 || !matches!(b[0], b'+' | b'-') || b[3] != b':' {
+        return None;
+    }
+    let two = |i: usize| {
+        (b[i].is_ascii_digit() && b[i + 1].is_ascii_digit())
+            .then(|| i32::from(b[i] - b'0') * 10 + i32::from(b[i + 1] - b'0'))
+    };
+    let (h, m) = (two(1)?, two(4)?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let secs = (h * 60 + m) * 60;
+    Some(if b[0] == b'-' { -secs } else { secs })
+}
+
 pub(crate) fn parse_timezone_spec(obj: &Bound<'_, PyAny>) -> PyResult<TimeZoneSpec> {
+    const MESSAGE: &str =
+        "timezone must be 'utc', 'local', an offset like '+02:00', or an offset in seconds";
     if let Ok(s) = obj.extract::<String>() {
         match s.to_ascii_lowercase().as_str() {
             "utc" => Ok(TimeZoneSpec::Utc),
             "local" => Ok(TimeZoneSpec::Local),
-            _ => Err(PyErr::new::<PyTypeError, _>(
-                "timezone must be 'utc', 'local', or an offset in seconds",
-            )),
+            _ => parse_offset_text(&s)
+                .map(TimeZoneSpec::FixedOffsetSeconds)
+                .ok_or_else(|| PyErr::new::<PyTypeError, _>(MESSAGE)),
         }
     } else if let Ok(secs) = obj.extract::<i32>() {
         Ok(TimeZoneSpec::FixedOffsetSeconds(secs))
     } else {
-        Err(PyErr::new::<PyTypeError, _>(
-            "timezone must be 'utc', 'local', or an offset in seconds",
-        ))
+        Err(PyErr::new::<PyTypeError, _>(MESSAGE))
     }
 }
 
@@ -339,9 +402,6 @@ impl PySheetPortSession {
                 let mut guard = workbook
                     .write_inner_detached()
                     .map_err(|err| SheetPortCallError::Runtime(err.into()))?;
-                // Internal mutations bypass the legacy `sheets` compatibility
-                // cache, so it is invalidated alongside the write (mirrors
-                // `PyWorkbook::with_workbook_mut`).
                 let mut sheetport = SheetPort::from_bindings(&mut guard, bindings_clone)
                     .map_err(SheetPortCallError::Runtime)?;
                 let output = f(&mut sheetport).map_err(SheetPortCallError::Runtime)?;
@@ -349,10 +409,6 @@ impl PySheetPortSession {
                 Ok((output, bindings))
             },
         );
-
-        // The cache is cleared regardless of outcome: a failed write may still
-        // have mutated cells before erroring.
-        self.workbook.clear_sheet_cache();
 
         match outcome {
             Ok((output, bindings)) => {

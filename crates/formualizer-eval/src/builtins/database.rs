@@ -24,12 +24,14 @@
 //! - Multiple columns in same row have AND relationship
 //! - Supports comparison operators (>, <, >=, <=, <>), wildcards (*, ?)
 
-use super::utils::{ARG_ANY_ONE, coerce_num, criteria_match};
-use crate::args::{ArgSchema, CriteriaPredicate, parse_criteria};
+use super::utils::{ARG_ANY_ONE, WorkPoll, coerce_num, criteria_match_for};
+use crate::args::{ArgSchema, CriteriaPredicate, parse_database_criteria};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
+use formualizer_parse::{ASTNode, parse, parser::ReferenceType};
+use std::collections::{HashMap, HashSet};
 
 /// Aggregation operation type for database functions
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,104 +90,251 @@ fn resolve_field_index(
     }
 }
 
+fn resolve_count_field(
+    arg: &ArgumentHandle<'_, '_>,
+    headers: &[LiteralValue],
+) -> Result<Option<usize>, ExcelError> {
+    if arg.is_omitted_slot() {
+        return Ok(None);
+    }
+    match arg.value()?.into_literal() {
+        LiteralValue::Empty => Ok(None),
+        value => resolve_field_index(&value, headers).map(Some),
+    }
+}
+
+enum Criterion {
+    Field {
+        column: usize,
+        predicate: CriteriaPredicate,
+    },
+    Formula {
+        ast: ASTNode,
+        cell: crate::CellRef,
+    },
+}
+
+/// One AND group, or `None` when the group cannot match any record.
+type CriteriaRow = Option<Vec<Criterion>>;
+
+/// The database column each criteria label names: the first database header
+/// equal to it ignoring case. `crit_names` holds the lowercased labels, `None`
+/// for a blank or non-text header.
+///
+/// Linear in both widths: the database headers are read once, and only
+/// until every label is found, as a scan per label would stop.
+fn map_criteria_labels(
+    crit_names: &[Option<String>],
+    db_headers: &[LiteralValue],
+    poll: &mut WorkPoll,
+) -> Result<Vec<Option<usize>>, ExcelError> {
+    let mut pending: HashSet<&str> = crit_names.iter().flatten().map(String::as_str).collect();
+    let mut found: HashMap<&str, usize> = HashMap::with_capacity(pending.len());
+    for (i, h) in db_headers.iter().enumerate() {
+        if pending.is_empty() {
+            break;
+        }
+        poll.tick()?;
+        if let LiteralValue::Text(hdr) = h
+            && let Some(name) = pending.take(hdr.to_lowercase().as_str())
+        {
+            found.insert(name, i);
+        }
+    }
+    Ok(crit_names
+        .iter()
+        .map(|name| name.as_deref().and_then(|name| found.get(name).copied()))
+        .collect())
+}
+
 /// Parse criteria range into a list of criteria rows.
-/// Each row is a vector of (column_index, predicate) pairs.
 /// Multiple rows have OR relationship; columns within a row have AND relationship.
+///
+/// A formula in a column without a matching database header is evaluated
+/// for each record with relative rows shifted from the first record.
 fn parse_criteria_range(
     criteria_view: &crate::engine::range_view::RangeView<'_>,
     db_headers: &[LiteralValue],
-) -> Result<Vec<Vec<(usize, CriteriaPredicate)>>, ExcelError> {
+    ctx: &dyn FunctionContext<'_>,
+    poll: &mut WorkPoll,
+) -> Result<Vec<CriteriaRow>, ExcelError> {
     let (crit_rows, crit_cols) = criteria_view.dims();
     if crit_rows < 1 || crit_cols < 1 {
         return Ok(vec![]);
     }
 
-    // First row is criteria headers - map to database column indices
-    let mut crit_col_map: Vec<Option<usize>> = Vec::with_capacity(crit_cols);
+    // First row is criteria headers - map to database column indices.
+    // A blank or non-text header is not a database label.
+    let mut crit_names: Vec<Option<String>> = Vec::with_capacity(crit_cols);
     for c in 0..crit_cols {
-        let crit_header = criteria_view.get_cell(0, c);
-        if let LiteralValue::Text(name) = &crit_header {
-            let name_lower = name.to_lowercase();
-            let mut found = None;
-            for (i, h) in db_headers.iter().enumerate() {
-                if let LiteralValue::Text(hdr) = h
-                    && hdr.to_lowercase() == name_lower
-                {
-                    found = Some(i);
-                    break;
-                }
-            }
-            crit_col_map.push(found);
-        } else if matches!(crit_header, LiteralValue::Empty) {
-            crit_col_map.push(None);
-        } else {
-            // Non-text, non-empty header - try to match as-is
-            crit_col_map.push(None);
-        }
+        poll.tick()?;
+        crit_names.push(match criteria_view.get_cell(0, c) {
+            LiteralValue::Text(name) => Some(name.to_lowercase()),
+            _ => None,
+        });
     }
+    let crit_col_map = map_criteria_labels(&crit_names, db_headers, poll)?;
+
+    let origin = if criteria_view.is_sheet_backed() && crit_col_map.contains(&None) {
+        let reference = ReferenceType::cell(
+            Some(criteria_view.sheet_name().to_owned()),
+            criteria_view.start_row() as u32 + 1,
+            criteria_view.start_col() as u32 + 1,
+        );
+        ctx.inspect_reference(&reference)?
+            .and_then(|info| info.first_cell)
+    } else {
+        None
+    };
 
     // Parse criteria rows (starting from row 1)
     let mut criteria_rows = Vec::new();
     for r in 1..crit_rows {
         let mut row_criteria = Vec::new();
         let mut has_any_criteria = false;
+        let mut never = false;
 
         for (c, db_col) in crit_col_map.iter().enumerate() {
+            poll.tick()?;
+            if db_col.is_none()
+                && let Some(origin) = origin
+            {
+                let coord = crate::Coord::new(
+                    origin.coord.row() + r as u32,
+                    origin.coord.col() + c as u32,
+                    false,
+                    false,
+                );
+                let cell = crate::CellRef::new(origin.sheet_id, coord);
+                if let Some(formula) = ctx.formula_text_at_cell(cell)? {
+                    has_any_criteria = true;
+                    match parse(&formula) {
+                        Ok(ast) => row_criteria.push(Criterion::Formula { ast, cell }),
+                        Err(_) => never = true,
+                    }
+                    continue;
+                }
+            }
+
             let crit_val = criteria_view.get_cell(r, c);
             if matches!(crit_val, LiteralValue::Empty) {
                 continue;
             }
 
-            if let Some(db_col) = db_col {
-                let pred = parse_criteria(&crit_val)?;
-                row_criteria.push((*db_col, pred));
-                has_any_criteria = true;
+            has_any_criteria = true;
+            if let Some(column) = db_col {
+                let predicate =
+                    parse_database_criteria(&crit_val, criteria_view.sheet().date_system)?;
+                row_criteria.push(Criterion::Field {
+                    column: *column,
+                    predicate,
+                });
+            } else if !matches!(crit_val, LiteralValue::Boolean(true)) {
+                never = true;
             }
         }
 
         if has_any_criteria {
-            criteria_rows.push(row_criteria);
+            criteria_rows.push(if never { None } else { Some(row_criteria) });
         }
     }
 
     Ok(criteria_rows)
 }
 
-/// Check if a database row matches any of the criteria rows (OR relationship).
-/// Each criteria row is a list of (column_index, predicate) pairs (AND relationship).
+/// Test OR groups in order, evaluating each group as an AND of its criteria.
 fn row_matches_criteria(
     db_view: &crate::engine::range_view::RangeView<'_>,
     row: usize,
-    criteria_rows: &[Vec<(usize, CriteriaPredicate)>],
-) -> bool {
-    // If no criteria, all rows match
+    criteria_rows: &[CriteriaRow],
+    criteria_arg: &ArgumentHandle<'_, '_>,
+    criteria_sheet: &str,
+    poll: &mut WorkPoll,
+) -> Result<bool, ExcelError> {
+    poll.tick()?;
     if criteria_rows.is_empty() {
-        return true;
+        return Ok(true);
     }
-
-    // OR relationship between criteria rows
-    for crit_row in criteria_rows {
-        let mut all_match = true;
-        // AND relationship within a criteria row
-        for (col_idx, pred) in crit_row {
-            let cell_val = db_view.get_cell(row, *col_idx);
-            if !criteria_match(pred, &cell_val) {
-                all_match = false;
-                break;
+    'groups: for group in criteria_rows.iter().flatten() {
+        for criterion in group {
+            let matches = match criterion {
+                Criterion::Field { column, predicate } => {
+                    poll.tick()?;
+                    criteria_match_for(
+                        predicate,
+                        &db_view.get_cell(row, *column),
+                        db_view.sheet().date_system,
+                    )
+                }
+                Criterion::Formula { ast, cell } => {
+                    // One evaluation can cost anything, so the limits are
+                    // checked before each one, as for a LAMBDA call.
+                    poll.tick_and_poll()?;
+                    match criteria_arg.evaluate_cell_formula_with_row_offset(
+                        ast,
+                        criteria_sheet,
+                        *cell,
+                        row - 1,
+                    ) {
+                        Ok(LiteralValue::Boolean(true)) => true,
+                        Err(error) | Ok(LiteralValue::Error(error))
+                            if super::logical_ext::is_live_fault(&error) =>
+                        {
+                            return Err(error);
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if !matches {
+                continue 'groups;
             }
         }
-        if all_match {
-            return true;
-        }
+        return Ok(true);
     }
+    Ok(false)
+}
 
-    false
+/// Resolve a database or criteria argument to a range. An error argument
+/// (for example a defined name whose formula is `#REF!`) is returned as that
+/// error; any other non-range value is `#VALUE!`.
+fn resolve_table_arg<'a, 'b>(
+    arg: &ArgumentHandle<'a, 'b>,
+    database: bool,
+) -> Result<crate::engine::range_view::RangeView<'b>, ExcelError> {
+    let view = if database {
+        arg.range_view_or_scalar()
+    } else {
+        arg.range_view()
+    };
+    match view {
+        // A name or expression that evaluates to an error arrives as a 1x1
+        // view of that error.
+        Ok(v) => match v.as_1x1() {
+            Some(LiteralValue::Error(e)) => Err(e),
+            _ => Ok(v),
+        },
+        Err(_) => match arg.value()?.into_literal() {
+            // Dates in the array are read in the workbook's date system, as
+            // the criteria compare them in it.
+            LiteralValue::Array(arr) => Ok(crate::engine::range_view::RangeView::from_owned_rows(
+                arr,
+                arg.date_system(),
+            )),
+            LiteralValue::Error(e) => Err(e),
+            _ => Err(ExcelError::new_value().with_message(if database {
+                "Database must be a range or array"
+            } else {
+                "Criteria must be a range or array"
+            })),
+        },
+    }
 }
 
 /// Core evaluation function for all D-functions.
 fn eval_d_function<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
     agg_type: DAggregate,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
@@ -198,22 +347,9 @@ fn eval_d_function<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view_or_scalar() {
+    let db_view = match resolve_table_arg(&args[0], true) {
         Ok(v) => v,
-        Err(_) => {
-            // Try to get as array literal
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     let (db_rows, db_cols) = db_view.dims();
@@ -228,36 +364,43 @@ fn eval_d_function<'a, 'b>(
     let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
 
     // Get field argument and resolve to column index
-    let field_val = args[1].value()?.into_literal();
-    let field_idx = resolve_field_index(&field_val, &headers)?;
+    let field_idx = if agg_type == DAggregate::Count {
+        resolve_count_field(&args[1], &headers)?
+    } else {
+        Some(resolve_field_index(
+            &args[1].value()?.into_literal(),
+            &headers,
+        )?)
+    };
 
     // Get criteria range
-    let crit_view = match args[2].range_view() {
+    let crit_view = match resolve_table_arg(&args[2], false) {
         Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Collect matching values from the field column
     let mut values: Vec<f64> = Vec::new();
+    let mut matching_records = 0;
 
     // Iterate over data rows (starting from row 1, skipping header)
     for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
+        if row_matches_criteria(
+            &db_view,
+            row,
+            &criteria_rows,
+            &args[2],
+            crit_view.sheet_name(),
+            &mut poll,
+        )? {
+            let Some(field_idx) = field_idx else {
+                matching_records += 1;
+                continue;
+            };
             let cell_val = db_view.get_cell(row, field_idx);
 
             // For DCOUNT, only count numeric cells
@@ -293,7 +436,8 @@ fn eval_d_function<'a, 'b>(
     // Compute aggregate result
     let result = match agg_type {
         DAggregate::Sum => {
-            let sum: f64 = values.iter().sum();
+            // `Iterator::sum` of no f64 values is -0.0; Excel has no negative zero.
+            let sum = values.iter().fold(0.0, |acc, v| acc + v);
             LiteralValue::Number(sum)
         }
         DAggregate::Average => {
@@ -306,7 +450,7 @@ fn eval_d_function<'a, 'b>(
         }
         DAggregate::Count => {
             // DCOUNT counts only numeric cells
-            LiteralValue::Number(values.len() as f64)
+            LiteralValue::Number((values.len() + matching_records) as f64)
         }
         DAggregate::Max => {
             if values.is_empty() {
@@ -349,7 +493,7 @@ enum DStatOp {
 /// Core evaluation function for database statistical functions (DVAR, DVARP, DSTDEV, DSTDEVP).
 fn eval_d_stat_function<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
     stat_op: DStatOp,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
@@ -362,21 +506,9 @@ fn eval_d_stat_function<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view_or_scalar() {
+    let db_view = match resolve_table_arg(&args[0], true) {
         Ok(v) => v,
-        Err(_) => {
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     let (db_rows, db_cols) = db_view.dims();
@@ -395,31 +527,27 @@ fn eval_d_stat_function<'a, 'b>(
     let field_idx = resolve_field_index(&field_val, &headers)?;
 
     // Get criteria range
-    let crit_view = match args[2].range_view() {
+    let crit_view = match resolve_table_arg(&args[2], false) {
         Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Collect matching numeric values from the field column
     let mut values: Vec<f64> = Vec::new();
 
     for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
+        if row_matches_criteria(
+            &db_view,
+            row,
+            &criteria_rows,
+            &args[2],
+            crit_view.sheet_name(),
+            &mut poll,
+        )? {
             let cell_val = db_view.get_cell(row, field_idx);
 
             match &cell_val {
@@ -481,7 +609,7 @@ fn eval_d_stat_function<'a, 'b>(
 /// Core evaluation function for DGET - returns single value matching criteria.
 fn eval_dget<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
         return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -491,21 +619,9 @@ fn eval_dget<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view_or_scalar() {
+    let db_view = match resolve_table_arg(&args[0], true) {
         Ok(v) => v,
-        Err(_) => {
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     let (db_rows, db_cols) = db_view.dims();
@@ -524,31 +640,27 @@ fn eval_dget<'a, 'b>(
     let field_idx = resolve_field_index(&field_val, &headers)?;
 
     // Get criteria range
-    let crit_view = match args[2].range_view() {
+    let crit_view = match resolve_table_arg(&args[2], false) {
         Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Find matching values
     let mut matching_values: Vec<LiteralValue> = Vec::new();
 
     for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
+        if row_matches_criteria(
+            &db_view,
+            row,
+            &criteria_rows,
+            &args[2],
+            crit_view.sheet_name(),
+            &mut poll,
+        )? {
             let field_value = db_view.get_cell(row, field_idx);
             // DGET ignores records whose selected field is genuinely blank.
             // An explicit empty string is still a value and must be retained.
@@ -578,7 +690,7 @@ fn eval_dget<'a, 'b>(
 /// Core evaluation function for DCOUNTA - counts non-blank cells matching criteria.
 fn eval_dcounta<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
         return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -588,21 +700,9 @@ fn eval_dcounta<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view_or_scalar() {
+    let db_view = match resolve_table_arg(&args[0], true) {
         Ok(v) => v,
-        Err(_) => {
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     let (db_rows, db_cols) = db_view.dims();
@@ -617,35 +717,34 @@ fn eval_dcounta<'a, 'b>(
     let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
 
     // Get field argument and resolve to column index
-    let field_val = args[1].value()?.into_literal();
-    let field_idx = resolve_field_index(&field_val, &headers)?;
+    let field_idx = resolve_count_field(&args[1], &headers)?;
 
     // Get criteria range
-    let crit_view = match args[2].range_view() {
+    let crit_view = match resolve_table_arg(&args[2], false) {
         Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
-                )));
-            }
-        }
+        Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
     };
 
     // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    let mut poll = WorkPoll::new(ctx.cancellation_token());
+    let criteria_rows = parse_criteria_range(&crit_view, &headers, ctx, &mut poll)?;
 
     // Count non-blank cells in matching rows
     let mut count = 0;
 
     for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
+        if row_matches_criteria(
+            &db_view,
+            row,
+            &criteria_rows,
+            &args[2],
+            crit_view.sheet_name(),
+            &mut poll,
+        )? {
+            let Some(field_idx) = field_idx else {
+                count += 1;
+                continue;
+            };
             let cell_val = db_view.get_cell(row, field_idx);
 
             // DCOUNTA counts all non-blank cells (unlike DCOUNT which only counts numbers)
@@ -677,6 +776,8 @@ pub struct DSumFn;
 /// `DSUM` filters database rows using a criteria range, then adds the selected field values.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are evaluated with OR semantics; populated criteria columns within one row are ANDed.
 /// - `field` resolves by case-insensitive header text or 1-based column index; unknown headers and out-of-range indexes return `#VALUE!`.
 /// - Non-numeric values in the target field are ignored unless they coerce to numbers.
@@ -790,10 +891,10 @@ pub struct DSumFn;
 /// Variadic: false
 /// Signature: DSUM(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DSumFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DSUM"
@@ -829,6 +930,8 @@ pub struct DAverageFn;
 /// `DAVERAGE` applies criteria filtering first, then averages the numeric values in `field`.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are OR conditions, while criteria columns in the same row are AND conditions.
 /// - `field` can be a case-insensitive header name or a 1-based column index; invalid field resolution returns `#VALUE!`.
 /// - If no numeric values match, the function returns `#DIV/0!`.
@@ -942,10 +1045,10 @@ pub struct DAverageFn;
 /// Variadic: false
 /// Signature: DAVERAGE(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DAverageFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DAVERAGE"
@@ -981,6 +1084,9 @@ pub struct DCountFn;
 /// `DCOUNT` ignores non-numeric values in the selected field even when the row itself matches.
 ///
 /// # Remarks
+/// - An omitted or blank field counts matching records.
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are ORed, and criteria columns inside a single row are ANDed.
 /// - `field` header lookup is case-insensitive, and numeric `field` uses 1-based indexing; unresolved headers or invalid indexes return `#VALUE!`.
 /// - Only numeric field values contribute to the count.
@@ -1094,10 +1200,10 @@ pub struct DCountFn;
 /// Variadic: false
 /// Signature: DCOUNT(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DCountFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DCOUNT"
@@ -1133,6 +1239,8 @@ pub struct DMaxFn;
 /// `DMAX` scans the filtered records and returns the maximum numeric value found in `field`.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are OR conditions; multiple non-empty criteria columns in one row are AND conditions.
 /// - `field` can be a case-insensitive header string or a 1-based column index; failed resolution returns `#VALUE!`.
 /// - If no numeric values are matched, this implementation returns `0`.
@@ -1246,10 +1354,10 @@ pub struct DMaxFn;
 /// Variadic: false
 /// Signature: DMAX(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DMaxFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DMAX"
@@ -1285,6 +1393,8 @@ pub struct DMinFn;
 /// `DMIN` applies criteria filtering and then evaluates the minimum numeric value from `field`.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are ORed together; criteria columns on the same row are ANDed.
 /// - `field` resolves from a case-insensitive header label or 1-based index, and invalid resolution yields `#VALUE!`.
 /// - If no numeric values are matched, this implementation returns `0`.
@@ -1398,10 +1508,10 @@ pub struct DMinFn;
 /// Variadic: false
 /// Signature: DMIN(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DMinFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DMIN"
@@ -1437,6 +1547,8 @@ pub struct DProductFn;
 /// `DPRODUCT` filters the database first, then returns the product of numeric values in `field`.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are evaluated as OR alternatives; criteria columns in one row are AND constraints.
 /// - `field` resolves via case-insensitive header text or 1-based column index; unresolved field references return `#VALUE!`.
 /// - If no numeric values match, this implementation returns `0`.
@@ -1551,10 +1663,10 @@ pub struct DProductFn;
 /// Variadic: false
 /// Signature: DPRODUCT(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DProductFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DPRODUCT"
@@ -1590,6 +1702,8 @@ pub struct DStdevFn;
 /// `DSTDEV` computes standard deviation with the sample denominator (`n - 1`) after criteria filtering.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows represent OR branches; criteria columns in each row are combined with AND.
 /// - `field` is resolved by case-insensitive header text or 1-based column index; invalid field resolution returns `#VALUE!`.
 /// - At least two numeric values must match criteria, otherwise the result is `#DIV/0!`.
@@ -1703,10 +1817,10 @@ pub struct DStdevFn;
 /// Variadic: false
 /// Signature: DSTDEV(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DStdevFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DSTDEV"
@@ -1742,6 +1856,8 @@ pub struct DStdevPFn;
 /// `DSTDEVP` computes standard deviation with the population denominator (`n`) after criteria filtering.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are OR branches, and each row's populated criteria columns are ANDed.
 /// - `field` can be a case-insensitive header label or 1-based index; invalid lookup returns `#VALUE!`.
 /// - At least one numeric value must match criteria, otherwise the result is `#DIV/0!`.
@@ -1855,10 +1971,10 @@ pub struct DStdevPFn;
 /// Variadic: false
 /// Signature: DSTDEVP(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DStdevPFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DSTDEVP"
@@ -1894,6 +2010,8 @@ pub struct DVarFn;
 /// `DVAR` filters records first, then computes variance using the sample denominator (`n - 1`).
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are OR alternatives; criteria columns within each row are AND constraints.
 /// - `field` can be resolved by case-insensitive header text or 1-based index; unresolved fields return `#VALUE!`.
 /// - At least two numeric values must match criteria, otherwise the function returns `#DIV/0!`.
@@ -2007,10 +2125,10 @@ pub struct DVarFn;
 /// Variadic: false
 /// Signature: DVAR(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DVarFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DVAR"
@@ -2046,6 +2164,8 @@ pub struct DVarPFn;
 /// `DVARP` computes variance with the population denominator (`n`) over filtered records.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are OR branches; populated criteria cells in the same row are combined with AND.
 /// - `field` accepts case-insensitive header text or 1-based index; bad field/header resolution returns `#VALUE!`.
 /// - At least one numeric value must match criteria, otherwise the function returns `#DIV/0!`.
@@ -2159,10 +2279,10 @@ pub struct DVarPFn;
 /// Variadic: false
 /// Signature: DVARP(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DVarPFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DVARP"
@@ -2198,6 +2318,8 @@ pub struct DGetFn;
 /// `DGET` is useful for keyed lookups where criteria are expected to identify exactly one record.
 ///
 /// # Remarks
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - Criteria rows are OR alternatives; criteria columns inside one row are AND predicates.
 /// - `field` resolves from a case-insensitive header name or 1-based index; unresolved field/header references return `#VALUE!`.
 /// - Returns `#VALUE!` when no records match and `#NUM!` when multiple records match.
@@ -2312,10 +2434,10 @@ pub struct DGetFn;
 /// Variadic: false
 /// Signature: DGET(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DGetFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DGET"
@@ -2348,6 +2470,9 @@ pub struct DCountAFn;
 /// Counts non-blank values in a database field for records matching criteria.
 ///
 /// # Remarks
+/// - An omitted or blank field counts matching records.
+/// - An equality criterion for a date or number (`"10/26/1999"`, `"36459"`, `36459`) also
+///   matches text cells holding that date; `<>` and ordering criteria do not read date text.
 /// - `DCOUNTA` counts both text and numeric non-empty values.
 /// - Criteria rows are OR-ed; criteria columns in the same row are AND-ed.
 /// - Blank cells are excluded from the count.
@@ -2371,7 +2496,7 @@ pub struct DCountAFn;
 /// ```
 ///
 /// ```yaml,sandbox
-/// title: "Count all non-blank values in a field"
+/// title: "Count X, Y and the stored empty string as three entries"
 /// grid:
 ///   A1: "Item"
 ///   A2: "X"
@@ -2379,7 +2504,7 @@ pub struct DCountAFn;
 ///   A4: ""
 ///   C1: "Item"
 /// formula: "=DCOUNTA(A1:A4,\"Item\",C1:C1)"
-/// expected: 2
+/// expected: 3
 /// ```
 ///
 /// ```yaml,docs
@@ -2399,10 +2524,10 @@ pub struct DCountAFn;
 /// Variadic: false
 /// Signature: DCOUNTA(arg1: any@scalar)
 /// Arg schema: arg1{kinds=any,required=true,shape=scalar,by_ref=false,coercion=None,max=None,repeating=None,default=false}
-/// Caps: PURE, REDUCTION
+/// Caps: PURE, REDUCTION, DYNAMIC_DEPENDENCY
 /// [formualizer-docgen:schema:end]
 impl Function for DCountAFn {
-    func_caps!(PURE, REDUCTION);
+    func_caps!(PURE, REDUCTION, DYNAMIC_DEPENDENCY);
 
     fn name(&self) -> &'static str {
         "DCOUNTA"
@@ -2631,6 +2756,54 @@ mod tests {
 
         // Count of numeric cells in Salary where Age = 30: 2
         assert_eq!(result.into_literal(), LiteralValue::Number(2.0));
+    }
+
+    #[test]
+    fn computed_criteria_follow_relative_rows_and_track_shifted_dependencies() {
+        use crate::engine::{Engine, EvalConfig};
+
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        for (row, col, value) in [
+            (1, 1, LiteralValue::Text("Amount".into())),
+            (2, 1, LiteralValue::Int(12)),
+            (3, 1, LiteralValue::Int(7)),
+            (4, 1, LiteralValue::Int(30)),
+            (1, 3, LiteralValue::Text("Computed".into())),
+            (2, 5, LiteralValue::Int(15)),
+            (3, 5, LiteralValue::Int(5)),
+            (4, 5, LiteralValue::Int(20)),
+            (1, 6, LiteralValue::Int(2)),
+        ] {
+            engine.set_cell_value("Sheet1", row, col, value).unwrap();
+        }
+        for (row, col, formula) in [
+            (2, 3, "=A2>E2+$F$1"),
+            (1, 7, "=DSUM(A1:A4,1,C1:C2)"),
+            (2, 7, "=DCOUNT(A1:A4,,C1:C2)"),
+            (3, 7, "=DCOUNTA(A1:A4,,C1:C2)"),
+        ] {
+            engine
+                .set_cell_formula("Sheet1", row, col, parse(formula).unwrap())
+                .unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        for (row, expected) in [(1, 30.0), (2, 1.0), (3, 1.0)] {
+            assert_eq!(
+                engine.get_cell_value("Sheet1", row, 7).unwrap(),
+                LiteralValue::Number(expected)
+            );
+        }
+
+        engine
+            .set_cell_value("Sheet1", 3, 5, LiteralValue::Int(4))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        for (row, expected) in [(1, 37.0), (2, 2.0), (3, 2.0)] {
+            assert_eq!(
+                engine.get_cell_value("Sheet1", row, 7).unwrap(),
+                LiteralValue::Number(expected)
+            );
+        }
     }
 
     #[test]
